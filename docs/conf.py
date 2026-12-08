@@ -3,7 +3,7 @@
 project = "pyuppsala"
 copyright = "2026, Kushal Das"
 author = "Kushal Das"
-release = "0.13.1"
+release = "0.13.2"
 
 extensions = [
     "sphinx.ext.autodoc",

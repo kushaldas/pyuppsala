@@ -483,11 +483,11 @@ fall back to the string path automatically.
 ``native_document(element_or_tree)`` returns the native
 :class:`pyuppsala.Document` that owns an etree element or tree. It is the
 object to pass to document-aware APIs such as pybergshamra's XML-DSig signing
-and verification functions. Sibling extensions exchange owned XML rather than
-accessing its Rust-owned DOM directly. The outbound handoff uses
-``Document.to_xml_with_options(include_doctype=True)`` so preserved document
-metadata is not lost; mutations made through the returned Document are
-immediately visible to the etree proxies.
+and verification functions. Sibling extensions interact over a plain-Python
+boundary (streaming C14N chunks, enveloped-signature inspection, raw source
+bytes, or owned XML via ``Document.to_xml_with_options(include_doctype=True)``)
+rather than sharing Rust-owned DOM pointers via ``PyCapsule``; mutations made
+through the returned Document are immediately visible to the etree proxies.
 
 Exceptions
 ----------
@@ -591,7 +591,7 @@ API reference
 Current pyFF stylesheet compatibility
 -------------------------------------
 
-The Uppsala 0.12.1 dependency from crates.io supports external XSLT parameters
+The Uppsala 0.12.2 dependency from crates.io supports external XSLT parameters
 and the implicit ``xml`` namespace binding required by ``tidy.xsl`` and
 ``eidas-cleanup.xsl``. Copied attributes retain their namespace declarations
 when source ancestors are omitted, so the serialized result can be reparsed

@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.13.2 [2026-12-08]
+
+### Performance
+
+- Re-architect the native `etree` binding around Uppsala's compact flat-arena
+  DOM and x86_64 fast paths (see ADR 0007):
+  - Zero-copy immutable Python `bytes`/`str` backing (`InputBacking`) with
+    GIL-free runtime-dispatched AVX2 UTF-8 validation (`src/fast.rs`) and
+    single-call native `etree_fromstring`, `etree_fromstring_many`, and
+    `etree_create_element` entry points.
+  - GIL-aware `DocLock<T>` replacing `Mutex` on uncontended GIL paths while
+    preserving full atomic reader/writer locking during `py.detach`.
+  - Frozen, freelist-pooled native `_Element`, `_DocHolderBase`,
+    `ProxyChildIterator`, `ProxyDescendantIterator` (adaptive `1 -> 16 -> 128`
+    batching), and singleton `_EmptyIterator`, with a zero-weakref identity
+    proxy cache, open-addressed tag interning, and cached parent `nsmap`.
+  - Zero-alloc native ElementPath fast path for common `find`/`findall`/`findtext`
+    queries, direct `_Element` proxy XPath evaluation with cached evaluators,
+    single-pass compact byte `etree_tostring`, and O(1) Copy-on-Write
+    standalone `deepcopy` with compact-to-compact `append`.
+- Skip redundant write-locked tree traversals in `postprocess_parse_options`
+  using Uppsala's O(1) `has_any_misc_kind` check (cutting 94 MB `etree.fromstring`
+  parse time by ~4× and preserving unmutated document state).
+- Use `Document::import_subtree_prepend` in `_prepend_fragment_xml` so
+  prepending a fragment stays in `CompactTree` (~0.04 ms vs ~169 ms on 94 MB
+  SAML aggregates).
+- Add plain-Python streaming C14N and signature-inspection hooks
+  (`Document._stream_c14n`, `Document._inspect_enveloped_signature`,
+  `Document._raw_source_bytes`) so sibling libraries can canonicalize and
+  verify live documents without whole-document serialization or `PyCapsule`
+  FFI coupling.
+
+### Fixed
+
+- Rebuild the pre-order DFS continuation stack when a `CompactTree` document
+  is mutated mid-iteration inside `Element.iter()`, fixing premature iterator
+  termination after mutations such as `elt.text = None`.
+
+### Changed
+
+- Update Uppsala to 0.12.2.
+
 ## 0.13.1 [2026-11-09]
 
 ### Fixed

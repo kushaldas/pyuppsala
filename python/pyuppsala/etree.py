@@ -414,48 +414,10 @@ _CONTENT_KINDS = ("element", "comment", "processing_instruction")
 _TEXT_KINDS = ("text", "cdata")
 
 
-class _DocHolder(_u._DocHolderBase):
-    """Owns one native Document and an identity-stable proxy cache.
-
-    The document handle (``.doc``), the ``node_id -> weakref(_Element)`` cache,
-    ``proxy()``, and ``repoint_subtree()`` all live on the native
-    ``_DocHolderBase`` (see ``src/lib.rs``): the entire hit path (dict lookup +
-    weakref upgrade) and miss path (construct ``_Element``, insert a
-    callback-free weakref, bounded tombstone sweep) run in Rust with no Python
-    frame. This subclass keeps only the cold Python-side state: the ``ns<N>``
-    prefix counter and the XInclude base URL.
-    """
-
-    __slots__ = ("_ns_counter", "base_url")
-
-    def __init__(self, doc):
-        # ``doc`` is consumed by the native ``_DocHolderBase.__new__``; this
-        # __init__ only initialises the Python-side extras.
-        self._ns_counter = 0
-        # Base URL/path for resolving relative XInclude hrefs (set by parse()).
-        self.base_url = None
-
-    def new_prefix(self, node):
-        """Generate a fresh ``ns<N>`` prefix not already in scope on ``node``.
-
-        Skips any ``ns<N>`` already declared on ``node`` or an ancestor so a
-        generated prefix never shadows or redeclares an existing binding. A
-        parsed document may itself use ``ns0``, ``ns1`` ... for its own
-        namespaces, and reusing one of those would silently change the URI those
-        QNames resolve to.
-        """
-        in_scope = set()
-        n = node
-        while n is not None and n.kind == "element":
-            for pfx, _uri in n.namespace_declarations:
-                if pfx is not None:
-                    in_scope.add(pfx)
-            n = n.parent
-        while True:
-            pfx = "ns%d" % self._ns_counter
-            self._ns_counter += 1
-            if pfx not in in_scope:
-                return pfx
+# _DocHolder is implemented entirely in Rust (_DocHolderBase): owns the native
+# Document, zero-weakref raw-pointer identity proxy cache, open-addressed tag
+# intern table, parent nsmap cache, ns<N> prefix counter, and base_url.
+_DocHolder = _u._DocHolderBase
 
 
 def _text_run_from(node):
@@ -673,6 +635,8 @@ def _apply_attribs(el, attrib, extra):
 
 def Element(_tag, attrib=None, nsmap=None, **extra):
     """Create a new standalone element (the root of its own tree)."""
+    if attrib is None and nsmap is None and not extra and isinstance(_tag, str):
+        return _u.etree_create_element(_tag, _namespace_map)
     holder = _DocHolder(_u.Document.empty())
     node = _build_element(holder, _tag, nsmap)
     holder.doc.append_child(holder.doc.root, node)
@@ -800,562 +764,357 @@ _u._register_element_helpers(
 
 
 # ---------------------------------------------------------------------------
-# _Element
+# _Element (native freelist PyO3 type + cold Python method callbacks)
 # ---------------------------------------------------------------------------
 
+_Element = _u._Element
 
-class _Element(_u._ElementBase):
-    """A live view over a node in a native Document. Compatible with lxml's
-    ``_Element``.
 
-    Subclasses the native ``_ElementBase``, which owns the ``(_holder, _node,
-    _id)`` state (exposed as read/write properties) and the hot methods that
-    have been ported to Rust; the methods below are the remaining Python layer.
-    ``__slots__ = ()`` keeps instances dict-free -- all state lives in the native
-    base, and ``__weakref__`` is provided by the base's ``weakref`` support so
-    the per-document proxy cache can hold callback-free weakrefs.
-    """
+def _el_repr(self):
+    """An lxml-style repr, distinguishing elements, comments and PIs."""
+    kind = self._node.kind
+    if kind == "comment":
+        return "<!--%s-->" % (self._node.comment_text or "")
+    if kind == "processing_instruction":
+        return "<?%s?>" % self._node.pi_target
+    return "<Element %s at 0x%x>" % (self.tag, id(self))
 
-    __slots__ = ()
 
-    # -- identity / repr --------------------------------------------------
+def _el_attrib(self):
+    """A live ``dict``-like view of this element's attributes."""
+    return _Attrib(self)
 
-    def __repr__(self):
-        """An lxml-style repr, distinguishing elements, comments and PIs."""
-        kind = self._node.kind
-        if kind == "comment":
-            return "<!--%s-->" % (self._node.comment_text or "")
-        if kind == "processing_instruction":
-            return "<?%s?>" % self._node.pi_target
-        return "<Element %s at 0x%x>" % (self.tag, id(self))
 
-    # -- tag --------------------------------------------------------------
-    # The `tag` property (Clark-notation getter + rename setter) is provided
-    # natively by _ElementBase. The getter returns the Clark string directly for
-    # elements (the hot path) and the Comment/ProcessingInstruction factory for
-    # comment/PI nodes; the setter delegates the cold namespace-finalisation back
-    # to `_set_element_tag` below (registered via _register_element_helpers).
+def _el_ensure_ns_prefix(self, ns):
+    """Return a serialization prefix for ``ns`` that is in scope on this
+    element, declaring one here if none is inherited."""
+    n = self._node
+    while n is not None and n.kind == "element":
+        for pfx, uri in n.namespace_declarations:
+            if uri == ns and pfx is not None:
+                return pfx
+        n = n.parent
+    pfx = _namespace_map.get(ns)
+    if pfx is None:
+        pfx = self._holder.new_prefix(self._node)
+    self._holder.doc.set_namespace_declaration(self._node, pfx, ns)
+    return pfx
 
-    # -- text / tail ------------------------------------------------------
-    # ElementTree's .text/.tail are virtual views over real sibling text nodes
-    # in uppsala's DOM: .text is the element's leading text-node child, and
-    # .tail is the text node immediately following the element. Storing them as
-    # real nodes means serialization needs no special handling.
-    #
-    # Both properties are provided natively by _ElementBase: the getters collect
-    # the leading/trailing Text+CDATA run under one lock (and return the
-    # comment/PI body for those node kinds), while the cold, mutation-heavy
-    # setters delegate to `_set_element_text` / `_set_element_tail` below
-    # (registered via _register_element_helpers).
 
-    # -- attributes -------------------------------------------------------
-
-    @property
-    def attrib(self):
-        """A live ``dict``-like view of this element's attributes."""
-        return _Attrib(self)
-
-    def _ensure_ns_prefix(self, ns):
-        """Return a serialization prefix for ``ns`` that is in scope on this
-        element, declaring one here if none is inherited.
-
-        Walks self and ancestors for an existing non-default declaration of
-        ``ns``; otherwise falls back to a registered prefix or a generated
-        ``ns<N>`` and declares it on this element.
-        """
-        n = self._node
-        while n is not None and n.kind == "element":
-            for pfx, uri in n.namespace_declarations:
-                if uri == ns and pfx is not None:
-                    return pfx
-            n = n.parent
-        pfx = _namespace_map.get(ns)
-        if pfx is None:
-            pfx = self._holder.new_prefix(self._node)
-        self._holder.doc.set_namespace_declaration(self._node, pfx, ns)
-        return pfx
-
-    def set(self, key, value):
-        """Set attribute ``key`` (str or QName) to ``value``.
-
-        For namespaced attributes, ensures a usable prefix is in scope (declaring
-        one if needed) so the attribute serializes correctly.
-
-        ``set("xmlns", uri)`` and ``set("xmlns:<prefix>", uri)`` are treated as
-        namespace declarations, recorded on the element so they serialize as
-        real ``xmlns`` output rather than a sanitized ``xmlns_`` attribute.
-        Default declarations do not alter existing expanded element names.
-        """
-        _check_xml_string(value)
-        if isinstance(key, str):
-            if key == "xmlns":
-                self._holder.doc.set_namespace_declaration(self._node, None, value)
-                return
-            if key.startswith("xmlns:"):
-                prefix = key[len("xmlns:") :]
-                if not prefix:
-                    raise ValueError("namespace prefix must not be empty")
-                self._holder.doc.set_namespace_declaration(
-                    self._node, prefix, value
-                )
-                return
-        ns, local = _split_key(key)
-        prefix = None
-        if ns:
-            prefix = self._ensure_ns_prefix(ns)
-        self._node.set_attribute(local, value, ns, prefix)
-
-    # -- children / sequence protocol ------------------------------------
-    # Only element/comment/PI children participate; text/CDATA are surfaced via
-    # .text/.tail instead (see _content_children).
-
-    # __len__ is provided natively by _ElementBase (counts content children
-    # without materialising the child list).
-
-    def __iter__(self):
-        """Iterate over child elements (and comments/PIs) as proxies."""
-        # Fully native and *lazy* (see ElementBase._iter_children): each step
-        # is one sibling hop plus a proxy-cache lookup, so early-termination
-        # patterns like ``next(iter(el))`` on a wide element do not pay to
-        # materialise every child's proxy up front.
-        return self._iter_children()
-
-    def __getitem__(self, index):
-        """Index or slice into the child elements."""
-        if isinstance(index, slice):
-            # Full slice (``el[:]``): every child is needed, so fetch all the
-            # cached proxies in one native call.
-            if index.start is None and index.stop is None and index.step in (None, 1):
-                return self._children_proxies()
-            # Partial slice: materialise proxies only for the selected
-            # children, so e.g. ``el[:2]`` on a wide element stays O(slice)
-            # instead of O(children).
-            kids = _content_children(self._node)
-            return [self._holder.proxy(k) for k in kids[index]]
-        # Scalar index: materialise only the selected child's proxy rather than
-        # every child's. `_content_children` returns cheap native handles; the
-        # list index handles negative indices and out-of-range IndexError.
-        kids = _content_children(self._node)
-        return self._holder.proxy(kids[index])
-
-    def __setitem__(self, index, element):
-        """Replace the child at ``index``, or splice a slice of children.
-
-        Scalar assignment (``el[i] = child``) replaces one child. Slice
-        assignment (``el[i:j] = iterable`` / ``el[:] = iterable``) matches
-        lxml/ElementTree: the selected children are removed and the new elements
-        spliced in at ``start``. Elements already in this tree are *moved*
-        (so ``el[:] = sorted(el, key=...)`` reorders in place, as pyFF's sort
-        pipe relies on); elements from another document are deep-copied in.
-        """
-        if isinstance(index, slice):
-            self._setslice(index, element)
+def _el_set(self, key, value):
+    """Set attribute ``key`` (str or QName) to ``value``."""
+    _check_xml_string(value)
+    if isinstance(key, str):
+        if key == "xmlns":
+            self._holder.doc.set_namespace_declaration(self._node, None, value)
             return
-        kids = _content_children(self._node)
-        old = kids[index]
-        # Insert the new child in place, then remove the old one (with its tail).
-        node, tail = self._adopt(element)
-        self._holder.doc.insert_before(self._node, node, old)
-        _extract(self._holder, old)
-        _attach_tail(self._holder, self._node, tail, node)
-
-    def _setslice(self, index, value):
-        """Back ``el[start:stop:step] = value`` (see :meth:`__setitem__`)."""
-        kids = _content_children(self._node)
-        start, stop, step = index.indices(len(kids))
-        new_els = list(value)
-
-        if step != 1:
-            # Extended slice: element-wise replacement, lengths must match
-            # (same rule as list / lxml). Done in three phases so a right-hand
-            # side that reuses elements from the target range works -- e.g.
-            # ``r[0:4:2] = [r[2], r[0]]`` (a swap). Adopting/detaching inside a
-            # single loop, as before, could remove a node another slot still
-            # needs, so capture stable anchors first, then adopt, then place.
-            positions = list(range(start, stop, step))
-            targets = [kids[p] for p in positions]
-            if len(targets) != len(new_els):
-                raise ValueError(
-                    "attempt to assign sequence of size %d to extended slice of size %d"
-                    % (len(new_els), len(targets))
-                )
-            target_ids = {t.node_id for t in targets}
-            # RHS elements already in this tree get *moved* (detached from their
-            # current slot), so they cannot serve as stable insertion anchors.
-            reused_ids = {el._node.node_id for el in new_els if self._is_child(el)}
-            # For each slot capture, up front, its anchor: the first following
-            # sibling that is neither a target (about to be removed) nor a reused
-            # RHS node (about to move), so it stays put through the whole
-            # operation. ``None`` => append. Anchors only go None as a trailing
-            # run, so appended slots keep their relative order.
-            anchors = []
-            for p in positions:
-                anchor = None
-                for k in kids[p + 1:]:
-                    if k.node_id not in target_ids and k.node_id not in reused_ids:
-                        anchor = k
-                        break
-                anchors.append(anchor)
-            # Phase 1: materialize every RHS element (detach reused, deep-copy
-            # foreign) before touching any target.
-            adopted = [self._adopt(el) for el in new_els]
-            adopted_ids = {node.node_id for node, _tail in adopted}
-            # Phase 2: drop old targets not themselves reused as an RHS element.
-            for old in targets:
-                if old.node_id not in adopted_ids:
-                    _extract(self._holder, old)
-            # Phase 3: place each replacement before its captured anchor.
-            for (node, tail), anchor in zip(adopted, anchors):
-                _attach(self._holder, self._node, node, tail, ref=anchor)
+        if key.startswith("xmlns:"):
+            prefix = key[len("xmlns:") :]
+            if not prefix:
+                raise ValueError("namespace prefix must not be empty")
+            self._holder.doc.set_namespace_declaration(self._node, prefix, value)
             return
+    ns, local = _split_key(key)
+    prefix = None
+    if ns:
+        prefix = _el_ensure_ns_prefix(self, ns)
+    self._node.set_attribute(local, value, ns, prefix)
 
-        # Simple slice (step == 1): splice ``[start:stop)`` -> ``new_els``.
-        # Adopt every new element first so each keeps its own tail; adopting
-        # detaches elements that are already our children (the move / reorder
-        # case) and deep-copies foreign ones. Doing this before any removal
-        # means a reused child is never dropped.
-        adopted = [self._adopt(el) for el in new_els]
-        adopted_ids = {node.node_id for node, _tail in adopted}
-        # Remove the old slice children that the new sequence did not reuse.
-        for k in kids[start:stop]:
-            if k.node_id not in adopted_ids:
-                _extract(self._holder, k)
-        # Insertion anchor: the first child after the slice that is still ours
-        # (i.e. was not moved into the new block); None means append at the end.
-        anchor = None
-        for k in kids[stop:]:
-            if k.node_id in adopted_ids:
-                continue
-            p = k.parent
-            if p is not None and p.node_id == self._id:
-                anchor = k
-                break
-        for node, tail in adopted:
-            _attach(self._holder, self._node, node, tail, ref=anchor)
 
-    def __delitem__(self, index):
-        """Remove the child at ``index`` (or the children in a slice)."""
-        kids = _content_children(self._node)
-        targets = kids[index] if isinstance(index, slice) else [kids[index]]
-        for k in targets:
-            _extract(self._holder, k)
+def _el_is_child(self, element):
+    """True if ``element`` is a direct child of this element."""
+    if not isinstance(element, _Element) or element._holder is not self._holder:
+        return False
+    p = element._node.parent
+    return p is not None and p.node_id == self._id
 
-    def _is_child(self, element):
-        """True if ``element`` is a direct child of this element.
 
-        Requires the same backing document: ``node_id`` values are scoped per
-        document, so a node from another tree can share an id with one of ours
-        and must not be mistaken for a child.
-        """
-        if not isinstance(element, _Element) or element._holder is not self._holder:
-            return False
-        p = element._node.parent
-        return p is not None and p.node_id == self._id
+def _el_clone_into_self(self, src_el):
+    """Deep-copy ``src_el`` (from another document) into this holder."""
+    sh = src_el._holder
+    dst = self._holder
+    snode = src_el._node
+    stail = _following_text_run(snode)
+    new_node = dst.doc.import_subtree(snode, inherit_ns=True)
+    new_tail = [_clone_node(dst, text_node) for text_node in stail]
+    _repoint_subtree(sh, dst, snode, new_node)
+    if snode.parent is not None:
+        for text_node in stail:
+            sh.doc.detach(text_node)
+        sh.doc.detach(snode)
+    return new_node, new_tail
 
-    def __contains__(self, element):
-        """True if ``element`` is a direct child of this element."""
-        return self._is_child(element)
 
-    def index(self, child, start=None, stop=None):
-        """Return the position of ``child`` among this element's children.
-
-        ``start``/``stop`` bound the search range and follow list/lxml
-        semantics: a negative value counts from the end of the child list.
-        Raises ValueError if ``child`` is not a child of this element (including
-        a non-element or an element from a different document) or falls outside
-        the requested range.
-        """
-        if not isinstance(child, _Element) or child._holder is not self._holder:
-            raise ValueError("element is not a child of this node")
-        kids = _content_children(self._node)
-        ids = [k.node_id for k in kids]
-        try:
-            pos = ids.index(child._node.node_id)
-        except ValueError:
-            raise ValueError("element is not a child of this node") from None
-        # Normalize negative bounds to offsets from the end, like list.index.
-        n = len(kids)
-        if start is not None:
-            if start < 0:
-                start = max(n + start, 0)
-            if pos < start:
-                raise ValueError("element is not in the requested range")
-        if stop is not None:
-            if stop < 0:
-                stop += n
-            if pos >= stop:
-                raise ValueError("element is not in the requested range")
-        return pos
-
-    # -- mutation ---------------------------------------------------------
-
-    def _adopt(self, element):
-        """Return ``(native_node, tail)`` in this holder for ``element``,
-        cloning across documents when necessary."""
-        if not isinstance(element, _Element):
-            # All mutation entry points (append/insert/replace/addnext/...) flow
-            # through here, so this is the single place to reject non-elements
-            # with lxml's TypeError instead of a stray AttributeError.
-            raise TypeError(
-                "Argument must be an Element, got %s" % type(element).__name__
-            )
-        if element._holder is self._holder:
-            tail = _extract(self._holder, element._node)
-            return element._node, tail
-        return self._clone_into_self(element)
-
-    def _clone_into_self(self, src_el):
-        """Deep-copy ``src_el`` (from another document) into this holder.
-
-        Returns ``(new_node, new_tail)``. The source subtree is cloned, its live
-        proxies are re-pointed onto the clones, and the original is detached from
-        its tree, so the net effect is a move with preserved object identity.
-        """
-        sh = src_el._holder
-        dst = self._holder
-        snode = src_el._node
-        stail = _following_text_run(snode)
-        # Native clone that also carries over namespaces inherited from
-        # ancestors outside the moved subtree, so prefixed/defaulted names stay
-        # declared in the destination (formerly a Python ancestor loop making
-        # one FFI call per declaration, the top cost of pyFF's aggregation).
-        new_node = dst.doc.import_subtree(snode, inherit_ns=True)
-        new_tail = [_clone_node(dst, text_node) for text_node in stail]
-        _repoint_subtree(sh, dst, snode, new_node)
-        if snode.parent is not None:
-            for text_node in stail:
-                sh.doc.detach(text_node)
-            sh.doc.detach(snode)
-        return new_node, new_tail
-
-    def append(self, element):
-        """Append ``element`` as the last child (moving it if it has a parent)."""
-        node, tail = self._adopt(element)
-        _attach(self._holder, self._node, node, tail)
-
-    def extend(self, elements):
-        """Append each element in ``elements`` in order."""
-        for el in elements:
-            self.append(el)
-
-    def insert(self, index, element):
-        """Insert ``element`` at ``index`` among the child elements."""
-        node, tail = self._adopt(element)
-        kids = _content_children(self._node)
-        n = len(kids)
-        # Clamp the index like list.insert: negative counts from the end, and an
-        # out-of-range index appends.
-        if index < 0:
-            index += n
-        if index < 0:
-            index = 0
-        ref = kids[index] if index < n else None
-        _attach(self._holder, self._node, node, tail, ref)
-
-    def remove(self, element):
-        """Remove direct child ``element`` (and its tail). Raises if not a child."""
-        if not self._is_child(element):
-            raise ValueError("Element is not a child of this node.")
-        _extract(self._holder, element._node)
-
-    def replace(self, old_element, new_element):
-        """Replace child ``old_element`` with ``new_element`` in place."""
-        if not self._is_child(old_element):
-            raise ValueError("Element is not a child of this node.")
-        node, tail = self._adopt(new_element)
-        self._holder.doc.insert_before(self._node, node, old_element._node)
-        _extract(self._holder, old_element._node)
-        _attach_tail(self._holder, self._node, tail, node)
-
-    def addnext(self, element):
-        """Insert ``element`` as this element's next sibling."""
-        parent = self._node.parent
-        if parent is None:
-            raise TypeError("cannot add sibling to a root element")
-        node, tail = self._adopt(element)
-        self._holder.doc.insert_after(parent, node, self._node)
-        _attach_tail(self._holder, parent, tail, node)
-
-    def addprevious(self, element):
-        """Insert ``element`` as this element's previous sibling."""
-        parent = self._node.parent
-        if parent is None:
-            raise TypeError("cannot add sibling to a root element")
-        node, tail = self._adopt(element)
-        self._holder.doc.insert_before(parent, node, self._node)
-        _attach_tail(self._holder, parent, tail, node)
-
-    def makeelement(self, _tag, attrib=None, nsmap=None, **extra):
-        """Create a new (detached) element in the same document as this one."""
-        node = _build_element(self._holder, _tag, nsmap)
-        _finalize_element_ns(self._holder, node)
-        el = self._holder.proxy(node)
-        _apply_attribs(el, attrib, extra)
-        return el
-
-    def __copy__(self):
-        """Return a detached deep copy in its own document (lxml copies subtrees)."""
-        return self.__deepcopy__(None)
-
-    def __deepcopy__(self, memo):
-        """Return a detached deep copy of this element and its subtree.
-
-        The copy is imported natively into a fresh document and carries inherited
-        namespace declarations needed to serialize standalone. It has no parent
-        and no tail, matching lxml's subtree copy behavior.
-        """
-        return _standalone_clone(self)
-
-    # -- navigation -------------------------------------------------------
-
-    # getparent() is provided natively by ElementBase (parent lookup + proxy
-    # cache in one native call); do not shadow it here.
-
-    def itersiblings(self, tag=None, preceding=False):
-        """Yield following (or, with ``preceding=True``, preceding) sibling
-        elements, optionally filtered by ``tag``."""
-        sib = self.getprevious if preceding else self.getnext
-        cur = sib()
-        while cur is not None:
-            if tag is None or _tag_matches(cur._node, tag):
-                yield cur
-            cur = cur.getprevious() if preceding else cur.getnext()
-
-    def iterancestors(self, tag=None):
-        """Yield ancestor elements from parent upward, optionally filtered by ``tag``."""
-        cur = self.getparent()
-        while cur is not None:
-            if tag is None or _tag_matches(cur._node, tag):
-                yield cur
-            cur = cur.getparent()
-
-    def iterdescendants(self, tag=None):
-        """Yield all descendant elements (excluding self) in document order."""
-        for e in self.iter(tag):
-            if e is not self:
-                yield e
-
-    def getroottree(self):
-        """Return an :class:`_ElementTree` wrapping this element's document."""
-        return _ElementTree(self._holder, self._holder.doc.document_element)
-
-    # -- traversal --------------------------------------------------------
-
-    def iter(self, tag=None):
-        """Iterate this element and all descendants in document (pre-order) order.
-
-        Matching follows lxml/ElementTree:
-
-        * ``tag=None`` yields everything (elements, comments and PIs);
-        * ``tag="*"`` is an element-only wildcard (comments/PIs excluded);
-        * a specific tag yields only matching elements.
-
-        Implementation note: this is the hottest path in the layer (callers and
-        ElementPath walk large subtrees repeatedly). The walk, the tag matching
-        AND the proxy-cache lookup all run natively: ``_iter_proxies`` returns a
-        native iterator whose ``__next__`` ends in the identity cache, so a
-        cache hit allocates no Python object at all and there is no per-match
-        generator frame. For a find-first pattern (``next(el.iter(tag))``) the
-        native iterator stops as soon as the first match is found.
-        """
-        # Normalise a QName argument to its Clark-notation string; the native
-        # filter understands None, "*", "{ns}local" and bare local names.
-        if isinstance(tag, QName):
-            tag = tag.text
-        return self._iter_proxies(tag)
-
-    def itertext(self):
-        """Yield all text and tail content in this subtree, in document order."""
-        # Ported from xml.etree.ElementTree.itertext: comments/PIs (non-str tags)
-        # contribute no text.
-        tag = self.tag
-        if not isinstance(tag, str) and tag is not None:
-            return
-        t = self.text
-        if t:
-            yield t
-        for e in self:
-            yield from e.itertext()
-            if e.tail:
-                yield e.tail
-
-    # -- search -----------------------------------------------------------
-
-    def find(self, path, namespaces=None):
-        """Return the first subelement matching the ElementPath ``path``, or None."""
-        return ElementPath.find(self, path, namespaces)
-
-    def findall(self, path, namespaces=None):
-        """Return all subelements matching the ElementPath ``path`` as a list."""
-        return ElementPath.findall(self, path, namespaces)
-
-    def findtext(self, path, default=None, namespaces=None):
-        """Return the text of the first match of ``path``, or ``default``."""
-        return ElementPath.findtext(self, path, default, namespaces)
-
-    def iterfind(self, path, namespaces=None):
-        """Iterate over all subelements matching the ElementPath ``path``."""
-        return ElementPath.iterfind(self, path, namespaces)
-
-    def xpath(self, _path, namespaces=None, smart_strings=True, **variables):
-        """Evaluate a full XPath 1.0 expression against this element as context.
-
-        Delegates to the native :class:`pyuppsala.XPathEvaluator`. Node-set
-        results are returned as ``_Element`` proxies; string/number/boolean
-        results are returned as the corresponding Python types.
-
-        ``smart_strings`` is accepted for lxml call-signature compatibility and
-        ignored: pyuppsala already returns plain ``str`` (never lxml's
-        parent-aware "smart" strings), so the flag has no effect.
-
-        XPath variable binding (lxml's ``$name`` keyword arguments) is not
-        supported by the underlying engine; passing any raises
-        ``NotImplementedError`` rather than silently ignoring it.
-        """
-        del smart_strings  # accepted for lxml compatibility; no behavioral effect
-        _reject_xpath_variables(variables)
-        return _evaluate_xpath(self, _make_xpath_evaluator(namespaces), _path)
-
-    def xinclude(self, *, network_access=False):
-        """Process W3C XInclude ``xi:include`` directives in this subtree.
-
-        Replaces each ``{http://www.w3.org/2001/XInclude}include`` element with
-        the referenced resource: ``parse="xml"`` (the default) splices in the
-        included document's root element; ``parse="text"`` inserts its text. A
-        child ``xi:fallback`` provides content if the resource cannot be loaded.
-        Relative ``href`` values resolve against the document's ``base_url``
-        (set by :func:`parse`). Local ``file`` URLs and filesystem paths must
-        stay within the including document's base directory after symlink
-        resolution, and each include target is capped at an internal byte limit.
-        Processing is recursive (included XML is itself scanned).
-
-        Remote ``http(s)``/``ftp`` targets are only fetched when
-        ``network_access=True``. The default is off (matching lxml parsers'
-        ``no_network=True`` default) so that running XInclude over untrusted XML
-        cannot be turned into an SSRF / data-exfiltration vector; a blocked
-        network target behaves like any other load failure (its ``xi:fallback``
-        is used if present, otherwise :class:`XIncludeError` is raised).
-        """
-        _process_xincludes(
-            self, self._holder.base_url, allow_network=network_access
+def _el_adopt(self, element):
+    """Return ``(native_node, tail)`` in this holder for ``element``."""
+    if not isinstance(element, _Element):
+        raise TypeError(
+            "Argument must be an Element, got %s" % type(element).__name__
         )
-
-    # -- misc properties --------------------------------------------------
-
-    # nsmap / prefix / sourceline are provided natively by _ElementBase:
-    #   * nsmap   -- in-scope prefix->URI dict, built in Rust from the native
-    #                ancestor walk (inner binding wins, None key = default ns);
-    #   * prefix  -- the element tag's namespace prefix, or None;
-    #   * sourceline -- the 1-based source line, or None for built nodes.
-
-    @property
-    def base(self):
-        """The xml:base URI of this element. Not tracked in v1 (always None)."""
-        return None
+    if element._holder is self._holder:
+        tail = _extract(self._holder, element._node)
+        return element._node, tail
+    return _el_clone_into_self(self, element)
 
 
-# Hand the native proxy cache (_DocHolderBase) the concrete _Element class so
-# a cache miss constructs wrappers directly in Rust with no Python frame.
+def _el_setslice(self, index, value):
+    """Back ``el[start:stop:step] = value``."""
+    kids = _content_children(self._node)
+    start, stop, step = index.indices(len(kids))
+    new_els = list(value)
+
+    if step != 1:
+        positions = list(range(start, stop, step))
+        targets = [kids[p] for p in positions]
+        if len(targets) != len(new_els):
+            raise ValueError(
+                "attempt to assign sequence of size %d to extended slice of size %d"
+                % (len(new_els), len(targets))
+            )
+        target_ids = {t.node_id for t in targets}
+        reused_ids = {el._node.node_id for el in new_els if _el_is_child(self, el)}
+        anchors = []
+        for p in positions:
+            anchor = None
+            for k in kids[p + 1 :]:
+                if k.node_id not in target_ids and k.node_id not in reused_ids:
+                    anchor = k
+                    break
+            anchors.append(anchor)
+        adopted = [_el_adopt(self, el) for el in new_els]
+        adopted_ids = {node.node_id for node, _tail in adopted}
+        for old in targets:
+            if old.node_id not in adopted_ids:
+                _extract(self._holder, old)
+        for (node, tail), anchor in zip(adopted, anchors):
+            _attach(self._holder, self._node, node, tail, ref=anchor)
+        return
+
+    adopted = [_el_adopt(self, el) for el in new_els]
+    adopted_ids = {node.node_id for node, _tail in adopted}
+    for k in kids[start:stop]:
+        if k.node_id not in adopted_ids:
+            _extract(self._holder, k)
+    anchor = None
+    for k in kids[stop:]:
+        if k.node_id in adopted_ids:
+            continue
+        p = k.parent
+        if p is not None and p.node_id == self._id:
+            anchor = k
+            break
+    for node, tail in adopted:
+        _attach(self._holder, self._node, node, tail, ref=anchor)
+
+
+def _el_setitem(self, index, element):
+    """Replace the child at ``index``, or splice a slice of children."""
+    if isinstance(index, slice):
+        _el_setslice(self, index, element)
+        return
+    kids = _content_children(self._node)
+    old = kids[index]
+    node, tail = _el_adopt(self, element)
+    self._holder.doc.insert_before(self._node, node, old)
+    _extract(self._holder, old)
+    _attach_tail(self._holder, self._node, tail, node)
+
+
+def _el_delitem(self, index):
+    """Remove the child at ``index`` (or the children in a slice)."""
+    kids = _content_children(self._node)
+    targets = kids[index] if isinstance(index, slice) else [kids[index]]
+    for k in targets:
+        _extract(self._holder, k)
+
+
+def _el_index(self, child, start=None, stop=None):
+    """Return the position of ``child`` among this element's children."""
+    if not isinstance(child, _Element) or child._holder is not self._holder:
+        raise ValueError("element is not a child of this node")
+    kids = _content_children(self._node)
+    ids = [k.node_id for k in kids]
+    try:
+        pos = ids.index(child._node.node_id)
+    except ValueError:
+        raise ValueError("element is not a child of this node") from None
+    n = len(kids)
+    if start is not None:
+        if start < 0:
+            start = max(n + start, 0)
+        if pos < start:
+            raise ValueError("element is not in the requested range")
+    if stop is not None:
+        if stop < 0:
+            stop += n
+        if pos >= stop:
+            raise ValueError("element is not in the requested range")
+    return pos
+
+
+def _el_insert(self, index, element):
+    """Insert ``element`` at ``index`` among the child elements."""
+    node, tail = _el_adopt(self, element)
+    kids = _content_children(self._node)
+    n = len(kids)
+    if index < 0:
+        index += n
+    if index < 0:
+        index = 0
+    ref = kids[index] if index < n else None
+    _attach(self._holder, self._node, node, tail, ref)
+
+
+def _el_remove(self, element):
+    """Remove direct child ``element`` (and its tail). Raises if not a child."""
+    if not _el_is_child(self, element):
+        raise ValueError("Element is not a child of this node.")
+    _extract(self._holder, element._node)
+
+
+def _el_replace(self, old_element, new_element):
+    """Replace child ``old_element`` with ``new_element`` in place."""
+    if not _el_is_child(self, old_element):
+        raise ValueError("Element is not a child of this node.")
+    node, tail = _el_adopt(self, new_element)
+    self._holder.doc.insert_before(self._node, node, old_element._node)
+    _extract(self._holder, old_element._node)
+    _attach_tail(self._holder, self._node, tail, node)
+
+
+def _el_addnext(self, element):
+    """Insert ``element`` as this element's next sibling."""
+    parent = self._node.parent
+    if parent is None:
+        raise TypeError("cannot add sibling to a root element")
+    node, tail = _el_adopt(self, element)
+    self._holder.doc.insert_after(parent, node, self._node)
+    _attach_tail(self._holder, parent, tail, node)
+
+
+def _el_addprevious(self, element):
+    """Insert ``element`` as this element's previous sibling."""
+    parent = self._node.parent
+    if parent is None:
+        raise TypeError("cannot add sibling to a root element")
+    node, tail = _el_adopt(self, element)
+    self._holder.doc.insert_before(parent, node, self._node)
+    _attach_tail(self._holder, parent, tail, node)
+
+
+def _el_makeelement(self, _tag, attrib=None, nsmap=None, **extra):
+    """Create a new (detached) element in the same document as this one."""
+    node = _build_element(self._holder, _tag, nsmap)
+    _finalize_element_ns(self._holder, node)
+    el = self._holder.proxy(node)
+    _apply_attribs(el, attrib, extra)
+    return el
+
+
+def _el_itersiblings(self, tag=None, preceding=False):
+    """Yield following (or preceding) sibling elements, optionally filtered by ``tag``."""
+    sib = self.getprevious if preceding else self.getnext
+    cur = sib()
+    while cur is not None:
+        if tag is None or _tag_matches(cur._node, tag):
+            yield cur
+        cur = cur.getprevious() if preceding else cur.getnext()
+
+
+def _el_iterancestors(self, tag=None):
+    """Yield ancestor elements from parent upward, optionally filtered by ``tag``."""
+    cur = self.getparent()
+    while cur is not None:
+        if tag is None or _tag_matches(cur._node, tag):
+            yield cur
+        cur = cur.getparent()
+
+
+def _el_iterdescendants(self, tag=None):
+    """Yield all descendant elements (excluding self) in document order."""
+    for e in self.iter(tag):
+        if e is not self:
+            yield e
+
+
+def _el_getroottree(self):
+    """Return an :class:`_ElementTree` wrapping this element's document."""
+    return _ElementTree(self._holder, self._holder.doc.document_element)
+
+
+def _el_itertext(self):
+    """Yield all text and tail content in this subtree, in document order."""
+    tag = self.tag
+    if not isinstance(tag, str) and tag is not None:
+        return
+    t = self.text
+    if t:
+        yield t
+    for e in self:
+        yield from e.itertext()
+        if e.tail:
+            yield e.tail
+
+
+def _el_find(self, path, namespaces=None):
+    """ElementPath fallback for ``_Element.find`` on complex or prefixed paths."""
+    return ElementPath.find(self, path, namespaces)
+
+
+def _el_findall(self, path, namespaces=None):
+    """ElementPath fallback for ``_Element.findall`` on complex or prefixed paths."""
+    return ElementPath.findall(self, path, namespaces)
+
+
+def _el_findtext(self, path, default=None, namespaces=None):
+    """ElementPath fallback for ``_Element.findtext`` on complex or prefixed paths."""
+    return ElementPath.findtext(self, path, default, namespaces)
+
+
+def _el_iterfind(self, path, namespaces=None):
+    """ElementPath implementation for ``_Element.iterfind``."""
+    return ElementPath.iterfind(self, path, namespaces)
+
+
+def _el_xpath(self, _path, namespaces=None, smart_strings=True, **variables):
+    """Evaluate an XPath 1.0 expression via the cached native evaluator."""
+    del smart_strings
+    _reject_xpath_variables(variables)
+    return _evaluate_xpath(self, _get_cached_xpath_evaluator(namespaces), _path)
+
+
+def _el_xinclude(self, *, network_access=False):
+    """Process ``xi:include`` directives relative to this element's base URL."""
+    _process_xincludes(self, self._holder.base_url, allow_network=network_access)
+
+
+_u._register_element_cold_methods(
+    {
+        "repr": _el_repr,
+        "attrib": _el_attrib,
+        "set": _el_set,
+        "setitem": _el_setitem,
+        "delitem": _el_delitem,
+        "index": _el_index,
+        "insert": _el_insert,
+        "remove": _el_remove,
+        "replace": _el_replace,
+        "addnext": _el_addnext,
+        "addprevious": _el_addprevious,
+        "makeelement": _el_makeelement,
+        "itersiblings": _el_itersiblings,
+        "iterancestors": _el_iterancestors,
+        "iterdescendants": _el_iterdescendants,
+        "itertext": _el_itertext,
+        "getroottree": _el_getroottree,
+        "xinclude": _el_xinclude,
+        "xpath": _el_xpath,
+        "find": _el_find,
+        "findall": _el_findall,
+        "findtext": _el_findtext,
+        "iterfind": _el_iterfind,
+    }
+)
 _u._register_element_type(_Element)
 
 
@@ -1891,7 +1650,9 @@ def fromstring(text, parser=None):
     for byte input: the bytes are decoded with it before parsing. It has no
     effect on ``str`` input, which is already decoded.
     """
-    opts = parser._opts if parser is not None else {}
+    if parser is None:
+        return _u.etree_fromstring(text)
+    opts = parser._opts
     kw = _parse_kwargs(opts)
     encoding = opts.get("encoding")
     try:
@@ -1950,7 +1711,9 @@ def fromstring_many(texts, parser=None, max_threads=None):
     exactly as in :func:`fromstring`, including post-processing options such
     as ``remove_comments``.
     """
-    opts = parser._opts if parser is not None else {}
+    if parser is None:
+        return _u.etree_fromstring_many(texts, max_threads)
+    opts = parser._opts
     kw = _parse_kwargs(opts)
     encoding = opts.get("encoding")
 
@@ -2198,28 +1961,46 @@ def tostring(
     # Output form. ``encoding="unicode"`` returns ``str``. ASCII (the default)
     # and UTF-8 are produced as bytes natively; any other codec serializes to
     # ``str`` and encodes with ``xmlcharrefreplace`` below.
-    unicode_out = _is_unicode_encoding(encoding)
-    enc = "ASCII" if encoding is None else str(encoding)
-    enc_lower = enc.lower()
-    native_ascii = not unicode_out and enc_lower in ("ascii", "us-ascii")
-    native_utf8 = not unicode_out and enc_lower in ("utf-8", "utf8")
-    as_bytes = native_ascii or native_utf8
-    xmlns_empty = b'xmlns=""' if as_bytes else 'xmlns=""'
+    if encoding is None:
+        unicode_out = False
+        enc = "ASCII"
+        enc_lower = "ascii"
+        native_ascii = True
+        as_bytes = True
+    else:
+        enc = str(encoding)
+        enc_lower = enc.lower()
+        unicode_out = enc_lower == "unicode"
+        native_ascii = not unicode_out and enc_lower in ("ascii", "us-ascii")
+        as_bytes = native_ascii or (not unicode_out and enc_lower in ("utf-8", "utf8"))
 
-    text = _serialize_node(element._node, pretty_print, as_bytes, native_ascii)
-    if xmlns_empty in text and element._node.has_bare_name_under_default_namespace(
-        dict(element._node.nsmap()).get(None) or None
-    ):
-        # lxml preserves bare expanded names in memory even when an explicit
-        # default declaration would lexically place them in a namespace. The
-        # native serializer protects QName round-tripping by emitting xmlns="",
-        # so qualify a detached copy to reproduce lxml's lexical output without
-        # mutating the live tree.
-        serialization_element = _standalone_clone(element)
-        _qualify_default_namespace_subtree(serialization_element._node)
-        text = _serialize_node(
-            serialization_element._node, pretty_print, as_bytes, native_ascii
-        )
+    # Native single-pass fast path for _Element serialization (zero Node wrapper,
+    # zero Python xmlns="" scan on compact documents).
+    text = (
+        _u.etree_tostring(element, pretty_print, as_bytes, native_ascii)
+        if isinstance(element, _Element)
+        else None
+    )
+    if text is None:
+        if isinstance(element, _Element):
+            # Rare fallback: bare-name element under an active default namespace
+            # on a mutable document -> qualify a detached copy.
+            serialization_element = _standalone_clone(element)
+            _qualify_default_namespace_subtree(serialization_element._node)
+            text = _serialize_node(
+                serialization_element._node, pretty_print, as_bytes, native_ascii
+            )
+        else:
+            xmlns_empty = b'xmlns=""' if as_bytes else 'xmlns=""'
+            text = _serialize_node(element._node, pretty_print, as_bytes, native_ascii)
+            if xmlns_empty in text and element._node.has_bare_name_under_default_namespace(
+                dict(element._node.nsmap()).get(None) or None
+            ):
+                serialization_element = _standalone_clone(element)
+                _qualify_default_namespace_subtree(serialization_element._node)
+                text = _serialize_node(
+                    serialization_element._node, pretty_print, as_bytes, native_ascii
+                )
 
     # The DOCTYPE sits between the optional XML declaration and the root, so
     # prepend it before the declaration logic below (which prepends in turn).
@@ -2357,20 +2138,36 @@ def _make_xpath_evaluator(namespaces):
     return ev
 
 
+_XPATH_EVAL_CACHE = {}
+
+
+def _get_cached_xpath_evaluator(namespaces):
+    """Return a cached native XPathEvaluator for ``(MAX_XPATH_NODE_VISITS, namespaces)``
+    so repeated one-shot ``el.xpath(...)`` calls reuse the compiled XPath AST cache."""
+    try:
+        ns_key = (
+            tuple(sorted((pfx, uri) for pfx, uri in namespaces.items() if pfx))
+            if namespaces
+            else None
+        )
+        key = (MAX_XPATH_NODE_VISITS, ns_key)
+    except (TypeError, AttributeError):
+        return _make_xpath_evaluator(namespaces)
+    ev = _XPATH_EVAL_CACHE.get(key)
+    if ev is None:
+        if len(_XPATH_EVAL_CACHE) >= 32:
+            _XPATH_EVAL_CACHE.clear()
+        ev = _make_xpath_evaluator(namespaces)
+        _XPATH_EVAL_CACHE[key] = ev
+    return ev
+
+
 def _evaluate_xpath(element, ev, path):
     """Evaluate ``path`` with ``element`` as context on evaluator ``ev``."""
-    holder = element._holder
-    # Build the attribute-node and document-order indexes the engine needs
-    # for the attribute axis (``@name``) and correct node-set ordering/dedup.
-    # prepare_xpath() is a no-op while the tree is unchanged and rebuilds
-    # after a mutation, so it also picks up any tree edits made since the
-    # last evaluation.
-    holder.doc.prepare_xpath()
     try:
-        result = ev.evaluate(holder.doc, path, element._node)
+        return ev.evaluate_etree(element._holder, element._id, path)
     except _u.XPathError as e:
         raise XPathEvalError(str(e)) from e
-    return _wrap_xpath_result(holder, result)
 
 
 class XPath:

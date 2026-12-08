@@ -2267,3 +2267,436 @@ def test_document_bytes_serializer_and_fragment_prepend():
     assert root[0].tag == "{urn:ds}Signature"
     with pytest.raises(Exception):
         native._prepend_fragment_xml('<not-xml')
+
+
+def test_elementpath_predicate_only_paths_fallback():
+    """Predicate-only paths (`[@id]`, `./[@id]`, `.//[@id]`) and dot steps must
+    delegate to ElementPath instead of treating an empty tag as a local name."""
+    xml = '<root id="r"><child id="c1">one</child><child>two</child></root>'
+    root = P.fromstring(xml)
+
+    # Context-element predicate-only queries (`[@id]`, `[@id='r']`, `./[@id]`)
+    # must match the context element via ElementPath; verify parity with lxml.
+    if HAS_LXML:
+        lroot = L.fromstring(xml)
+        for path in ("[@id]", "[@id='r']", "[@id='missing']", "./[@id]"):
+            p_find = root.find(path)
+            l_find = lroot.find(path)
+            assert (p_find.tag if p_find is not None else None) == (
+                l_find.tag if l_find is not None else None
+            ), f"find({path!r}) mismatch"
+            assert [e.tag for e in root.findall(path)] == [
+                e.tag for e in lroot.findall(path)
+            ], f"findall({path!r}) mismatch"
+            assert root.findtext(path) == lroot.findtext(path), f"findtext({path!r}) mismatch"
+        with pytest.raises(SyntaxError):
+            lroot.find(".//[@id]")
+
+    # Explicit checks: `root.find("[@id]")` matches the context element via
+    # ElementPath, not an empty-named child; `.//[@id]` raises SyntaxError.
+    assert root.find("[@id]") is root
+    assert root.find("[@id='r']") is root
+    assert root.find("[@id='other']") is None
+    assert root.findall("[@id]") == [root]
+    assert root.find("./[@id]") is root
+    with pytest.raises(SyntaxError):
+        root.find(".//[@id]")
+    assert root.find("child/..") is root
+    assert root[0].find("./.") is root[0]
+
+
+def test_elementpath_inequality_predicates_fallback():
+    """Inequality predicates (`!=`) must delegate to ElementPath rather than
+    searching for a literal attribute name ending with `!`."""
+    import xml.etree.ElementTree as stdlib_et
+
+    xml = (
+        '<root xmlns:ns="urn:ns">'
+        '<item status="active">a</item>'
+        '<item status="disabled">b</item>'
+        '<item status="pending">c</item>'
+        '<ns:item status="disabled">d</ns:item>'
+        '<ns:item status="active">e</ns:item>'
+        "</root>"
+    )
+    root = P.fromstring(xml)
+    sroot = stdlib_et.fromstring(xml)
+
+    assert root.find("item[@status!='disabled']").text == "a"
+    assert [e.text for e in root.findall("item[@status!='disabled']")] == ["a", "c"]
+    assert root.findtext("item[@status!='disabled']") == "a"
+    assert [e.text for e in root.findall(".//item[@status!='disabled']")] == ["a", "c"]
+    assert [e.text for e in root.findall('{urn:ns}item[@status!="disabled"]')] == ["e"]
+    assert root.find("item[@status!='active']").text == "b"
+
+    for path in (
+        "item[@status!='disabled']",
+        ".//item[@status!='disabled']",
+        '{urn:ns}item[@status!="disabled"]',
+    ):
+        assert [e.text for e in root.findall(path)] == [
+            e.text for e in sroot.findall(path)
+        ], f"findall({path!r}) mismatch vs stdlib ElementTree"
+
+
+def test_iter_mid_iteration_compact_mutation():
+    """Mutating a CompactTree document mid-iteration inside `Element.iter()`
+    must rebuild the DFS stack and still visit all remaining elements."""
+    tags = [f"child{i}" for i in range(24)]
+    root = P.fromstring("<root>" + "".join(f"<{tag}>x</{tag}>" for tag in tags) + "</root>")
+    visited = []
+    for el in root.iter():
+        visited.append(el.tag)
+        if el.tag == tags[0]:
+            el.text = None
+    assert visited == ["root", *tags]
+
+
+def test_deepcopy_mutated_compact_doc_preserves_mut_gen():
+    """`copy.deepcopy()` / `copy.copy()` on a mutated compact root must preserve
+    `mut_gen` so `_raw_source_bytes()` returns `None` instead of stale original XML."""
+    import copy
+
+    raw = b"<r/>"
+    root = P.fromstring(raw)
+    assert root._holder.doc._raw_source_bytes() == raw
+
+    # Unmutated copy still preserves the zero-copy raw source fast path.
+    unmutated_copy = copy.deepcopy(root)
+    assert unmutated_copy._holder.doc._raw_source_bytes() == raw
+
+    # Append a foreign element (keeps CompactTree representation while incrementing mut_gen).
+    root.append(P.Element("x"))
+    assert root._holder.doc._raw_source_bytes() is None
+
+    deep_cloned = copy.deepcopy(root)
+    shallow_cloned = copy.copy(root)
+    assert deep_cloned._holder.doc._raw_source_bytes() is None
+    assert shallow_cloned._holder.doc._raw_source_bytes() is None
+    assert P.tostring(deep_cloned) == b"<r><x/></r>"
+    assert P.tostring(shallow_cloned) == b"<r><x/></r>"
+
+    # Mutating the clone does not affect the original (COW isolation intact).
+    deep_cloned.append(P.Element("y"))
+    assert P.tostring(deep_cloned) == b"<r><x/><y/></r>"
+    assert P.tostring(root) == b"<r><x/></r>"
+
+
+def test_element_read_across_contended_gil_release_keeps_holder_alive(wait_for_contention):
+    """Releasing the GIL while waiting on a contended `DocLock` must keep an
+    owned `DocHolderBase` reference and matching `node_id` pinned so replacing
+    `el._holder` from another thread cannot free the holder out from under an
+    in-flight getter/query."""
+    import copy
+    import gc
+    import threading
+    import weakref
+
+    operations = [
+        ("tag", lambda e: e.tag, "{urn:t}item"),
+        ("text", lambda e: e.text, "hello"),
+        ("get", lambda e: e.get("k"), "v"),
+        ("keys", lambda e: e.keys(), ["k"]),
+        ("values", lambda e: e.values(), ["v"]),
+        ("items", lambda e: e.items(), [("k", "v")]),
+        ("nsmap", lambda e: e.nsmap, {"ns": "urn:t"}),
+        ("prefix", lambda e: e.prefix, "ns"),
+        ("len", lambda e: len(e), 1),
+        ("find", lambda e: e.find("sub").tag, "sub"),
+        ("findall", lambda e: [c.tag for c in e.findall("sub")], ["sub"]),
+        ("findtext", lambda e: e.findtext("sub"), "world"),
+        ("getitem", lambda e: e[0].tag, "sub"),
+        ("slice", lambda e: [c.tag for c in e[:]], ["sub"]),
+        ("iter_children", lambda e: [c.tag for c in e], ["sub"]),
+        ("iter", lambda e: [c.tag for c in e.iter("sub")], ["sub"]),
+        (
+            "deepcopy",
+            lambda e: P.tostring(copy.deepcopy(e)),
+            b'<ns:item xmlns:ns="urn:t" k="v">hello<sub>world</sub></ns:item>',
+        ),
+    ]
+
+    for name, op, expected in operations:
+        el = P.fromstring(b'<ns:item xmlns:ns="urn:t" k="v">hello<sub>world</sub></ns:item>')
+        other = P.fromstring(b"<other><different/></other>")
+        doc = el._holder.doc
+        old_holder_ref = weakref.ref(el._holder)
+
+        in_stream = threading.Event()
+        holder_swapped = threading.Event()
+        holder_alive_while_waiting = []
+        reader_result = []
+        errors = []
+
+        def streamer():
+            first = True
+
+            def sink(_chunk):
+                nonlocal first
+                if not first:
+                    return
+                first = False
+                in_stream.set()
+                # Wait until the writer installs WRITER_WAITING and the reader
+                # blocks inside read_gil (releasing the GIL).
+                wait_for_contention(doc, 3)
+                # Replace el's holder & id while reader is waiting in read_gil.
+                el._holder = other._holder
+                el._id = other._id
+                gc.collect()
+                # Because the waiting reader retains an owned Py<DocHolderBase>,
+                # the old holder MUST still be alive while reader is in flight.
+                holder_alive_while_waiting.append(old_holder_ref() is not None)
+                holder_swapped.set()
+
+            try:
+                doc._stream_c14n(sink)
+            except BaseException as exc:
+                errors.append((name, "streamer", exc))
+
+        def writer():
+            try:
+                assert in_stream.wait(timeout=5.0)
+                doc.create_element("contend")
+            except BaseException as exc:
+                errors.append((name, "writer", exc))
+
+        def reader():
+            try:
+                assert in_stream.wait(timeout=5.0)
+                wait_for_contention(doc, 2)
+                reader_result.append(op(el))
+            except BaseException as exc:
+                errors.append((name, "reader", exc))
+
+        t_stream = threading.Thread(target=streamer)
+        t_write = threading.Thread(target=writer)
+        t_read = threading.Thread(target=reader)
+        t_stream.start()
+        t_write.start()
+        t_read.start()
+
+        for t in (t_stream, t_write, t_read):
+            t.join(timeout=10.0)
+            assert not t.is_alive(), f"deadlock in {name}"
+
+        assert not errors, f"errors in {name}: {errors!r}"
+        assert holder_swapped.is_set(), f"swap never ran in {name}"
+        assert holder_alive_while_waiting == [True], (
+            f"old holder was freed while {name} was waiting in read_gil"
+        )
+        assert reader_result == [expected], f"unexpected result for {name}: {reader_result!r}"
+        # After reader finishes, the old holder can be collected cleanly.
+        reader_result.clear()
+        del doc
+        gc.collect()
+        assert old_holder_ref() is None, f"old holder leaked in {name}"
+
+
+def test_concurrent_move_while_reading_and_streaming():
+    """Moving detached elements across documents via `dst.append(el)` while
+    other threads read `el.tag`/`el.nsmap`/`el.find` and stream must never
+    crash or corrupt element state."""
+    import threading
+
+    errors = []
+    for _ in range(25):
+        el = P.fromstring(b'<ns:item xmlns:ns="urn:t" k="v">hello<sub>world</sub></ns:item>')
+        dst = P.Element("dst")
+        src_doc = el._holder.doc
+        ready = threading.Barrier(3)
+
+        def streamer():
+            try:
+                ready.wait(timeout=5.0)
+                src_doc._stream_c14n(lambda _c: None)
+            except BaseException as exc:
+                errors.append(("streamer", exc))
+
+        def mover():
+            try:
+                ready.wait(timeout=5.0)
+                dst.append(el)
+            except BaseException as exc:
+                errors.append(("mover", exc))
+
+        def reader():
+            try:
+                ready.wait(timeout=5.0)
+                for _ in range(5):
+                    assert el.tag == "{urn:t}item"
+                    assert el.get("k") == "v"
+                    assert el.nsmap.get("ns") == "urn:t"
+                    assert el.findtext("sub") == "world"
+            except BaseException as exc:
+                errors.append(("reader", exc))
+
+        threads = [
+            threading.Thread(target=streamer),
+            threading.Thread(target=mover),
+            threading.Thread(target=reader),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+            assert not t.is_alive(), "thread deadlocked during concurrent move + read"
+    assert not errors, f"unexpected concurrent move/read errors: {errors!r}"
+
+
+def test_gc_reentrant_mutation_during_gil_read_rejected():
+    """GC callbacks or `__del__` finalizers triggered by Python allocations
+    inside `items()`, `keys()`, `values()`, and `nsmap` must fail fast with
+    `RuntimeError` if they attempt to mutate or start a detached operation on
+    the borrowed document, while allowing reentrant reads and dead-proxy cleanup."""
+    import gc
+    import sys
+
+    attrs_xml = " ".join(f'a{i}="val{i}"' for i in range(64))
+    xml = f'<ns:root xmlns:ns="urn:t" {attrs_xml}><child/><dead1/><dead2/></ns:root>'.encode()
+    expected_items = [(f"a{i}", f"val{i}") for i in range(64)]
+    expected_keys = [f"a{i}" for i in range(64)]
+    expected_values = [f"val{i}" for i in range(64)]
+    # CPython < 3.12 runs cyclic GC synchronously inside `_PyObject_GC_Alloc`
+    # (e.g. `PyTuple_New`, `PyList_New`, `PyDict_New`); CPython >= 3.12 defers
+    # allocation-triggered GC to the bytecode eval breaker after C calls return.
+    sync_alloc_gc = sys.version_info < (3, 12)
+
+    old_threshold = gc.get_threshold()
+    old_enabled = gc.isenabled()
+
+    # 1. Reentrant clear() / detached op via gc.callbacks during items(), keys(),
+    #    values(), and nsmap (both cache miss and cache hit) must raise RuntimeError
+    #    while reentrant reads succeed and the outer operation returns intact data.
+    #    Invoke the C methods/properties directly (no Python wrapper frame between
+    #    `gc.set_threshold(1, 1, 1)` and entering Rust) so GC triggers inside the
+    #    native allocation on CPython < 3.12.
+    for name, expected in (
+        ("items", expected_items),
+        ("keys", expected_keys),
+        ("values", expected_values),
+        ("nsmap_miss", {"ns": "urn:t"}),
+        ("nsmap_hit", {"ns": "urn:t"}),
+    ):
+        el = P.fromstring(xml)
+        if name == "nsmap_hit":
+            assert el.nsmap == {"ns": "urn:t"}
+
+        seen = {
+            "fired": False,
+            "write_err": None,
+            "detached_err": None,
+            "read_tag": None,
+            "read_attr": None,
+        }
+
+        def callback(phase, _info, target=el, bucket=seen):
+            if phase != "start" or bucket["fired"]:
+                return
+            bucket["fired"] = True
+            # Reentrant read on the same document must succeed.
+            bucket["read_tag"] = target.tag
+            bucket["read_attr"] = target.get("a0")
+            # Reentrant mutation must fail fast with RuntimeError while borrowed.
+            try:
+                target.clear()
+            except RuntimeError as exc:
+                bucket["write_err"] = exc
+            # Reentrant detached operation must fail fast while borrowed.
+            try:
+                target._holder.doc.to_xml()
+            except RuntimeError as exc:
+                bucket["detached_err"] = exc
+
+        gc.collect()
+        gc.callbacks.append(callback)
+        gc.enable()
+        gc.set_threshold(1, 1, 1)
+        try:
+            if name == "items":
+                result = el.items()
+            elif name == "keys":
+                result = el.keys()
+            elif name == "values":
+                result = el.values()
+            else:
+                result = el.nsmap
+        finally:
+            gc.set_threshold(*old_threshold)
+            if callback in gc.callbacks:
+                gc.callbacks.remove(callback)
+            if not old_enabled:
+                gc.disable()
+
+        assert result == expected, f"unexpected result for {name}"
+        if sync_alloc_gc:
+            assert seen["fired"], f"GC callback did not fire during {name}"
+            assert seen["read_tag"] == "{urn:t}root", f"reentrant read tag failed in {name}"
+            assert seen["read_attr"] == "val0", f"reentrant read attr failed in {name}"
+            assert isinstance(seen["write_err"], RuntimeError), (
+                f"expected RuntimeError on reentrant clear() during {name}, got {seen['write_err']!r}"
+            )
+            assert isinstance(seen["detached_err"], RuntimeError), (
+                f"expected RuntimeError on reentrant detached op during {name}, got {seen['detached_err']!r}"
+            )
+            # Document and element remain intact and usable after the borrow drops.
+            assert el.items() == expected_items
+            assert el._holder.doc.to_xml().startswith("<ns:root")
+        elif seen["fired"] and seen["write_err"] is not None:
+            assert isinstance(seen["write_err"], RuntimeError)
+            assert el.items() == expected_items
+        else:
+            # On CPython >= 3.12, eval-breaker GC runs after the C call returns;
+            # either way the document must remain valid and usable afterwards.
+            assert el._holder.doc.to_xml().startswith("<ns:root")
+
+    # 2. Reentrant clear() from a __del__ finalizer on a cyclic object collected
+    #    during el.items() must also fail fast with RuntimeError, and collecting
+    #    dead ElementBase proxies from the same document must succeed cleanly.
+    el = P.fromstring(xml)
+    finalizer_errors = []
+    finalizer_ran = []
+
+    class MutatingCycle:
+        def __init__(self, target):
+            self.target = target
+            self.self_ref = self
+
+        def __del__(self):
+            finalizer_ran.append(True)
+            try:
+                self.target.clear()
+            except RuntimeError as exc:
+                finalizer_errors.append(exc)
+
+    # Create cyclic garbage carrying both a __del__ mutator and dead child proxies
+    # from the same document (whose ElementBase::drop mutates HolderState).
+    dead_proxies = [el[1], el[2]]
+    dead_cycle = [dead_proxies]
+    dead_cycle.append(dead_cycle)
+    del dead_proxies, dead_cycle
+
+    MutatingCycle(el)
+
+    gc.enable()
+    gc.set_threshold(1, 1, 1)
+    try:
+        items = el.items()
+        nsmap = el.nsmap
+    finally:
+        gc.set_threshold(*old_threshold)
+        if not old_enabled:
+            gc.disable()
+
+    assert items == expected_items
+    assert nsmap == {"ns": "urn:t"}
+    if sync_alloc_gc:
+        assert len(finalizer_errors) == 1
+        assert isinstance(finalizer_errors[0], RuntimeError)
+        assert el.items() == expected_items
+    elif finalizer_errors:
+        assert isinstance(finalizer_errors[0], RuntimeError)
+    # After items() returns, clear() works normally again.
+    el.clear()
+    assert el.items() == []
+    assert len(el) == 0
