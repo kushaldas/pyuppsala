@@ -2694,3 +2694,219 @@ class TestStreamC14nLockingAndErrors:
         with pytest.raises(pyuppsala.XmlWellFormednessError) as exc_info3:
             pyuppsala.parse_bytes(bom_payload)
         assert "index 64" in str(exc_info3.value), str(exc_info3.value)
+
+    def test_concurrent_streaming_callbacks_cross_import_never_deadlock(self):
+        """Two documents streaming concurrently whose callbacks each import
+        their source node into the other document must never deadlock: the
+        out-of-order nested acquisition fails fast with RuntimeError while the
+        canonical-order acquisition completes cleanly."""
+        import threading
+
+        xml = "<root>" + "".join(f"<n id='x{i}'>payload-{i}</n>" for i in range(40)) + "</root>"
+        doc_a = pyuppsala.parse(xml)
+        doc_b = pyuppsala.parse(xml)
+        node_a = doc_a.document_element.first_child
+        node_b = doc_b.document_element.first_child
+
+        barrier = threading.Barrier(2)
+        outcomes = {}
+
+        def run_stream(label, src_doc, src_node, dst_doc):
+            did_import = False
+
+            def sink(_chunk):
+                nonlocal did_import
+                if did_import:
+                    return
+                did_import = True
+                barrier.wait(timeout=5.0)
+                cloned = dst_doc.import_subtree(src_node, inherit_ns=True)
+                dst_doc.append_child(dst_doc.document_element, cloned)
+
+            try:
+                src_doc._stream_c14n(sink)
+                outcomes[label] = ("ok", None)
+            except RuntimeError as exc:
+                outcomes[label] = ("runtime_error", str(exc))
+            except BaseException as exc:
+                outcomes[label] = ("unexpected", repr(exc))
+
+        t1 = threading.Thread(target=run_stream, args=("a->b", doc_a, node_a, doc_b))
+        t2 = threading.Thread(target=run_stream, args=("b->a", doc_b, node_b, doc_a))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        assert not t1.is_alive(), "t1 deadlocked on nested cross-document import"
+        assert not t2.is_alive(), "t2 deadlocked on nested cross-document import"
+
+        kinds = sorted(v[0] for v in outcomes.values())
+        assert kinds == ["ok", "runtime_error"], f"unexpected outcomes: {outcomes!r}"
+        err_msg = next(msg for kind, msg in outcomes.values() if kind == "runtime_error")
+        assert "canonical lock order" in err_msg
+
+        # Both documents remain intact and usable after the rejected cycle.
+        assert len(doc_a.to_xml()) > 0
+        assert len(doc_b.to_xml()) > 0
+
+    def test_concurrent_streaming_callbacks_etree_append_never_deadlock(self):
+        """Opposite `_stream_c14n` callbacks calling `etree._Element.append()`
+        with live child proxies (exercising both `lock_read_write_gil` and
+        `lock_two_read_gil` during `repoint_subtree_ids`) must never deadlock."""
+        import threading
+        from pyuppsala import etree as ET
+
+        xml = "<root>" + "".join(f"<item><child>{i}</child></item>" for i in range(20)) + "</root>"
+        root_a = ET.fromstring(xml)
+        root_b = ET.fromstring(xml)
+        # Keep live child proxies so repoint_subtree_ids takes the multi-proxy path.
+        item_a = root_a[0]
+        child_a = item_a[0]
+        item_b = root_b[0]
+        child_b = item_b[0]
+        assert child_a.text == "0" and child_b.text == "0"
+
+        barrier = threading.Barrier(2)
+        outcomes = {}
+
+        def run_stream(label, src_root, src_item, dst_root):
+            did_append = False
+
+            def sink(_chunk):
+                nonlocal did_append
+                if did_append:
+                    return
+                did_append = True
+                barrier.wait(timeout=5.0)
+                dst_root.append(src_item)
+
+            try:
+                src_root._holder.doc._stream_c14n(sink)
+                outcomes[label] = ("ok", None)
+            except RuntimeError as exc:
+                outcomes[label] = ("runtime_error", str(exc))
+            except BaseException as exc:
+                outcomes[label] = ("unexpected", repr(exc))
+
+        t1 = threading.Thread(target=run_stream, args=("a->b", root_a, item_a, root_b))
+        t2 = threading.Thread(target=run_stream, args=("b->a", root_b, item_b, root_a))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        assert not t1.is_alive(), "t1 deadlocked on nested etree append"
+        assert not t2.is_alive(), "t2 deadlocked on nested etree append"
+
+        # Note: even the winning direction will raise RuntimeError on the
+        # post-import detach from `src_root` (since `src_item` has a parent in
+        # the currently streaming document), so both outcomes are RuntimeError
+        # or one ok + one RuntimeError, and NEVER a deadlock or unexpected error.
+        for label, (kind, detail) in outcomes.items():
+            assert kind in ("ok", "runtime_error"), f"{label} failed unexpectedly: {detail}"
+
+    def test_concurrent_streaming_callbacks_lock_two_read_never_deadlock(self):
+        """Opposite `_stream_c14n` callbacks calling `repoint_subtree` (which
+        uses `lock_two_read_gil`) while writers install `WRITER_WAITING` on
+        both documents must reject the out-of-order nested read instead of
+        deadlocking."""
+        import threading
+        import time
+        from pyuppsala import etree as ET
+
+        xml = "<root><a><b/></a></root>"
+        root_a = ET.fromstring(xml)
+        root_b = ET.fromstring(xml)
+        # Keep >=2 live proxies per holder so repoint_subtree enters lock_two_read_gil.
+        _keep_a = (root_a, root_a[0])
+        _keep_b = (root_b, root_b[0])
+        doc_a = root_a._holder.doc
+        doc_b = root_b._holder.doc
+        # Snapshot nodes before streaming so neither callback races on repointing.
+        node_a = root_a._node
+        node_b = root_b._node
+        holder_a = root_a._holder
+        holder_b = root_b._holder
+
+        in_stream_barrier = threading.Barrier(2)
+        writers_ready = threading.Event()
+        outcomes = {}
+        writer_errors = []
+
+        def run_stream(label, src_doc, src_h, dst_h, s_node, d_node):
+            called = False
+
+            def sink(_chunk):
+                nonlocal called
+                if called:
+                    return
+                called = True
+                in_stream_barrier.wait(timeout=5.0)
+                writers_ready.wait(timeout=5.0)
+                src_h.repoint_subtree(dst_h, s_node, d_node)
+
+            try:
+                src_doc._stream_c14n(sink)
+                outcomes[label] = ("ok", None)
+            except RuntimeError as exc:
+                outcomes[label] = ("runtime_error", str(exc))
+            except BaseException as exc:
+                outcomes[label] = ("unexpected", repr(exc))
+
+        def contending_writer(doc):
+            try:
+                doc.create_element("contend")
+            except BaseException as exc:
+                writer_errors.append(exc)
+
+        t1 = threading.Thread(
+            target=run_stream, args=("a->b", doc_a, holder_a, holder_b, node_a, node_b)
+        )
+        t2 = threading.Thread(
+            target=run_stream, args=("b->a", doc_b, holder_b, holder_a, node_b, node_a)
+        )
+        t1.start()
+        t2.start()
+
+        # Start writers on both docs once both streams are active, then let callbacks proceed.
+        time.sleep(0.02)
+        tw1 = threading.Thread(target=contending_writer, args=(doc_a,))
+        tw2 = threading.Thread(target=contending_writer, args=(doc_b,))
+        tw1.start()
+        tw2.start()
+        time.sleep(0.02)
+        writers_ready.set()
+
+        for t in (t1, t2, tw1, tw2):
+            t.join(timeout=10.0)
+            assert not t.is_alive(), "thread deadlocked in nested lock_two_read_gil"
+
+        assert not writer_errors, f"writer errors: {writer_errors!r}"
+        for label, (kind, detail) in outcomes.items():
+            assert kind in ("ok", "runtime_error"), f"{label} failed unexpectedly: {detail}"
+        assert any(kind == "runtime_error" and "canonical lock order" in detail for kind, detail in outcomes.values()), (
+            f"expected out-of-order lock_two_read_gil rejection, got: {outcomes!r}"
+        )
+        assert _keep_a and _keep_b
+
+    def test_single_thread_streaming_callback_cross_doc_import_succeeds(self):
+        """Uncontended cross-document imports from a single-threaded
+        `_stream_c14n` callback must succeed in both address directions without
+        spurious lock-order errors."""
+        doc_a = pyuppsala.parse("<a_root><x>1</x></a_root>")
+        doc_b = pyuppsala.parse("<b_root><y>2</y></b_root>")
+        node_a = doc_a.document_element.first_child
+        node_b = doc_b.document_element.first_child
+
+        for src_doc, src_node, dst_doc in ((doc_a, node_a, doc_b), (doc_b, node_b, doc_a)):
+            imported = []
+
+            def sink(_chunk):
+                if not imported:
+                    imported.append(dst_doc.import_subtree(src_node, inherit_ns=True))
+
+            src_doc._stream_c14n(sink)
+            assert len(imported) == 1
+            dst_doc.append_child(dst_doc.document_element, imported[0])
+
+        assert "<x>1</x>" in doc_b.to_xml()
+        assert "<y>2</y>" in doc_a.to_xml()

@@ -2349,3 +2349,202 @@ def test_iter_mid_iteration_compact_mutation():
         if el.tag == "a":
             el.text = None
     assert visited == ["root", "a", "b", "c"]
+
+
+def test_deepcopy_mutated_compact_doc_preserves_mut_gen():
+    """`copy.deepcopy()` / `copy.copy()` on a mutated compact root must preserve
+    `mut_gen` so `_raw_source_bytes()` returns `None` instead of stale original XML."""
+    import copy
+
+    raw = b"<r/>"
+    root = P.fromstring(raw)
+    assert root._holder.doc._raw_source_bytes() == raw
+
+    # Unmutated copy still preserves the zero-copy raw source fast path.
+    unmutated_copy = copy.deepcopy(root)
+    assert unmutated_copy._holder.doc._raw_source_bytes() == raw
+
+    # Append a foreign element (keeps CompactTree representation while incrementing mut_gen).
+    root.append(P.Element("x"))
+    assert root._holder.doc._raw_source_bytes() is None
+
+    deep_cloned = copy.deepcopy(root)
+    shallow_cloned = copy.copy(root)
+    assert deep_cloned._holder.doc._raw_source_bytes() is None
+    assert shallow_cloned._holder.doc._raw_source_bytes() is None
+    assert P.tostring(deep_cloned) == b"<r><x/></r>"
+    assert P.tostring(shallow_cloned) == b"<r><x/></r>"
+
+    # Mutating the clone does not affect the original (COW isolation intact).
+    deep_cloned.append(P.Element("y"))
+    assert P.tostring(deep_cloned) == b"<r><x/><y/></r>"
+    assert P.tostring(root) == b"<r><x/></r>"
+
+
+def test_element_read_across_contended_gil_release_keeps_holder_alive():
+    """Releasing the GIL while waiting on a contended `DocLock` must keep an
+    owned `DocHolderBase` reference and matching `node_id` pinned so replacing
+    `el._holder` from another thread cannot free the holder out from under an
+    in-flight getter/query."""
+    import copy
+    import gc
+    import threading
+    import time
+    import weakref
+
+    operations = [
+        ("tag", lambda e: e.tag, "{urn:t}item"),
+        ("text", lambda e: e.text, "hello"),
+        ("get", lambda e: e.get("k"), "v"),
+        ("keys", lambda e: e.keys(), ["k"]),
+        ("values", lambda e: e.values(), ["v"]),
+        ("items", lambda e: e.items(), [("k", "v")]),
+        ("nsmap", lambda e: e.nsmap, {"ns": "urn:t"}),
+        ("prefix", lambda e: e.prefix, "ns"),
+        ("len", lambda e: len(e), 1),
+        ("find", lambda e: e.find("sub").tag, "sub"),
+        ("findall", lambda e: [c.tag for c in e.findall("sub")], ["sub"]),
+        ("findtext", lambda e: e.findtext("sub"), "world"),
+        ("getitem", lambda e: e[0].tag, "sub"),
+        ("slice", lambda e: [c.tag for c in e[:]], ["sub"]),
+        ("iter_children", lambda e: [c.tag for c in e], ["sub"]),
+        ("iter", lambda e: [c.tag for c in e.iter("sub")], ["sub"]),
+        (
+            "deepcopy",
+            lambda e: P.tostring(copy.deepcopy(e)),
+            b'<ns:item xmlns:ns="urn:t" k="v">hello<sub>world</sub></ns:item>',
+        ),
+    ]
+
+    for name, op, expected in operations:
+        el = P.fromstring(b'<ns:item xmlns:ns="urn:t" k="v">hello<sub>world</sub></ns:item>')
+        other = P.fromstring(b"<other><different/></other>")
+        doc = el._holder.doc
+        old_holder_ref = weakref.ref(el._holder)
+
+        in_stream = threading.Event()
+        holder_swapped = threading.Event()
+        holder_alive_while_waiting = []
+        writer_started = threading.Event()
+        reader_started = threading.Event()
+        reader_result = []
+        errors = []
+
+        def streamer():
+            first = True
+
+            def sink(_chunk):
+                nonlocal first
+                if not first:
+                    return
+                first = False
+                in_stream.set()
+                # Wait until the writer installs WRITER_WAITING and the reader
+                # blocks inside read_gil (releasing the GIL).
+                writer_started.wait(timeout=5.0)
+                reader_started.wait(timeout=5.0)
+                time.sleep(0.02)
+                # Replace el's holder & id while reader is waiting in read_gil.
+                el._holder = other._holder
+                el._id = other._id
+                gc.collect()
+                # Because the waiting reader retains an owned Py<DocHolderBase>,
+                # the old holder MUST still be alive while reader is in flight.
+                holder_alive_while_waiting.append(old_holder_ref() is not None)
+                holder_swapped.set()
+
+            try:
+                doc._stream_c14n(sink)
+            except BaseException as exc:
+                errors.append((name, "streamer", exc))
+
+        def writer():
+            try:
+                in_stream.wait(timeout=5.0)
+                writer_started.set()
+                doc.create_element("contend")
+            except BaseException as exc:
+                errors.append((name, "writer", exc))
+
+        def reader():
+            try:
+                writer_started.wait(timeout=5.0)
+                time.sleep(0.005)
+                reader_started.set()
+                reader_result.append(op(el))
+            except BaseException as exc:
+                errors.append((name, "reader", exc))
+
+        t_stream = threading.Thread(target=streamer)
+        t_write = threading.Thread(target=writer)
+        t_read = threading.Thread(target=reader)
+        t_stream.start()
+        t_write.start()
+        t_read.start()
+
+        for t in (t_stream, t_write, t_read):
+            t.join(timeout=10.0)
+            assert not t.is_alive(), f"deadlock in {name}"
+
+        assert not errors, f"errors in {name}: {errors!r}"
+        assert holder_swapped.is_set(), f"swap never ran in {name}"
+        assert holder_alive_while_waiting == [True], (
+            f"old holder was freed while {name} was waiting in read_gil"
+        )
+        assert reader_result == [expected], f"unexpected result for {name}: {reader_result!r}"
+        # After reader finishes, the old holder can be collected cleanly.
+        reader_result.clear()
+        del doc
+        gc.collect()
+        assert old_holder_ref() is None, f"old holder leaked in {name}"
+
+
+def test_concurrent_move_while_reading_and_streaming():
+    """Moving detached elements across documents via `dst.append(el)` while
+    other threads read `el.tag`/`el.nsmap`/`el.find` and stream must never
+    crash or corrupt element state."""
+    import threading
+
+    errors = []
+    for _ in range(25):
+        el = P.fromstring(b'<ns:item xmlns:ns="urn:t" k="v">hello<sub>world</sub></ns:item>')
+        dst = P.Element("dst")
+        src_doc = el._holder.doc
+        ready = threading.Barrier(3)
+
+        def streamer():
+            try:
+                ready.wait(timeout=5.0)
+                src_doc._stream_c14n(lambda _c: None)
+            except BaseException as exc:
+                errors.append(("streamer", exc))
+
+        def mover():
+            try:
+                ready.wait(timeout=5.0)
+                dst.append(el)
+            except BaseException as exc:
+                errors.append(("mover", exc))
+
+        def reader():
+            try:
+                ready.wait(timeout=5.0)
+                for _ in range(5):
+                    assert el.tag == "{urn:t}item"
+                    assert el.get("k") == "v"
+                    assert el.nsmap.get("ns") == "urn:t"
+                    assert el.findtext("sub") == "world"
+            except BaseException as exc:
+                errors.append(("reader", exc))
+
+        threads = [
+            threading.Thread(target=streamer),
+            threading.Thread(target=mover),
+            threading.Thread(target=reader),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+            assert not t.is_alive(), "thread deadlocked during concurrent move + read"
+    assert not errors, f"unexpected concurrent move/read errors: {errors!r}"

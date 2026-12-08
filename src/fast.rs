@@ -315,6 +315,8 @@ const READER_MASK: i32 = WRITER_WAITING - 1;
 
 const REENTRANT_WRITE_ERR: &str =
     "Cannot mutate Document while an active streaming or detached operation holds a lock on it";
+const NESTED_LOCK_ORDER_ERR: &str =
+    "Cannot acquire contended Document lock out of canonical lock order while holding another Document lock";
 
 thread_local! {
     /// Atomically-acquired `DocLock` guards currently held by this thread as
@@ -356,6 +358,17 @@ fn current_thread_holds_lock(addr: usize) -> Option<bool> {
     })
 }
 
+/// Returns `true` if this thread may safely block waiting for `target_addr`
+/// without violating the global ascending-address lock order across all locks
+/// it currently holds.
+#[inline]
+fn can_block_for_lock(target_addr: usize) -> bool {
+    HELD_ATOMIC_LOCKS.with(|cell| {
+        let v = cell.borrow();
+        v.iter().all(|&(held_addr, _)| held_addr < target_addr)
+    })
+}
+
 /// Reader/writer lock optimized for Python extensions:
 /// - When no detached (off-GIL) thread is accessing this document
 ///   (`detached_active == 0`), a GIL-holding thread acquires a read or write
@@ -384,7 +397,7 @@ unsafe impl<T: Send> Send for DocLock<T> {}
 unsafe impl<T: Send + Sync> Sync for DocLock<T> {}
 
 /// Shared read guard returned by [`DocLock::read_gil`], [`DocLock::lock_read_write_gil`],
-/// [`DocLock::lock_two_read_gil`], or [`DetachedDoc::read`].
+/// [`DocLock::lock_two_read_gil`], or [`DetachedDoc::try_read`].
 pub(crate) struct DocReadGuard<'a, T> {
     lock: *const DocLock<T>,
     /// Keeps `detached_active > 0` and the `Arc` alive until after `Drop::drop`
@@ -502,21 +515,53 @@ pub(crate) struct DetachedDoc<T> {
 }
 
 impl<T> DetachedDoc<T> {
-    /// Acquire a shared read guard from an off-GIL thread via the atomic RwLock path.
+    /// Acquire a shared read guard from an off-GIL thread via the atomic RwLock
+    /// path, failing fast if blocking would violate the global lock order
+    /// relative to locks already held by this thread.
     #[inline]
-    pub(crate) fn read(&self) -> DocReadGuard<'_, T> {
-        self.arc.lock_read_atomic()
+    pub(crate) fn try_read(&self) -> Result<DocReadGuard<'_, T>, &'static str> {
+        let addr = self.arc.addr();
+        if current_thread_holds_lock(addr) == Some(true) {
+            return Err(REENTRANT_WRITE_ERR);
+        }
+        if !self.arc.try_lock_read_atomic_raw() {
+            if !can_block_for_lock(addr) {
+                return Err(NESTED_LOCK_ORDER_ERR);
+            }
+            self.arc.lock_read_slow_raw();
+        }
+        record_lock_held(addr, false);
+        Ok(DocReadGuard {
+            lock: Arc::as_ptr(&self.arc),
+            _detached: None,
+            atomic: true,
+            _marker: PhantomData,
+        })
     }
 
     /// Acquire an exclusive write guard from an off-GIL thread via the atomic
     /// RwLock path, failing fast if the current thread already holds a lock on
-    /// this document (e.g., from a `_stream_c14n` callback).
+    /// this document (e.g., from a `_stream_c14n` callback) or if blocking
+    /// would violate the global lock order.
     #[inline]
     pub(crate) fn try_write(&self) -> Result<DocWriteGuard<'_, T>, &'static str> {
-        if current_thread_holds_lock(self.arc.addr()).is_some() {
+        let addr = self.arc.addr();
+        if current_thread_holds_lock(addr).is_some() {
             return Err(REENTRANT_WRITE_ERR);
         }
-        Ok(self.arc.lock_write_atomic())
+        if !self.arc.try_lock_write_atomic_raw() {
+            if !can_block_for_lock(addr) {
+                return Err(NESTED_LOCK_ORDER_ERR);
+            }
+            self.arc.lock_write_slow_raw();
+        }
+        record_lock_held(addr, true);
+        Ok(DocWriteGuard {
+            lock: Arc::as_ptr(&self.arc),
+            _detached: None,
+            atomic: true,
+            _marker: PhantomData,
+        })
     }
 }
 
@@ -549,16 +594,20 @@ impl<T> DocLock<T> {
     ///
     /// Releases the GIL if contended with an active detached operation so
     /// callbacks that re-acquire the GIL cannot deadlock. Re-entrant reads on
-    /// the same thread bypass `WRITER_WAITING`. Keeps `detached_active > 0`
-    /// until the atomic guard drops so no concurrent GIL thread can take the
-    /// untracked fast path while this guard is held.
+    /// the same thread bypass `WRITER_WAITING`. Nested contended reads that
+    /// would violate the ascending address lock order fail fast with
+    /// `RuntimeError`. Keeps `detached_active > 0` until the atomic guard
+    /// drops so no concurrent GIL thread can take the untracked fast path.
     #[inline(always)]
-    pub(crate) fn read_gil<'a>(self: &'a Arc<Self>, py: Python<'a>) -> DocReadGuard<'a, T>
+    pub(crate) fn read_gil<'a>(
+        self: &'a Arc<Self>,
+        py: Python<'a>,
+    ) -> PyResult<DocReadGuard<'a, T>>
     where
         T: Send + Sync,
     {
         if self.detached_active.load(Ordering::Acquire) == 0 {
-            return DocReadGuard::fast(self);
+            return Ok(DocReadGuard::fast(self));
         }
         let detached = DocLock::enter_detached(self, py);
         DocLock::read_gil_with_detached(detached, py)
@@ -568,10 +617,12 @@ impl<T> DocLock<T> {
     ///
     /// Returns `RuntimeError` if the current thread already holds a lock on
     /// this document (for example, a mutation attempted from inside a
-    /// `Document._stream_c14n` callback). When another thread holds the lock,
-    /// releases the GIL while waiting so detached threads needing the GIL can
-    /// finish without deadlocking. Keeps `detached_active > 0` until the atomic
-    /// guard drops so no concurrent GIL thread can take the untracked fast path.
+    /// `Document._stream_c14n` callback) or if blocking would violate the
+    /// global lock order relative to locks already held by this thread. When
+    /// another thread holds the lock, releases the GIL while waiting so
+    /// detached threads needing the GIL can finish without deadlocking. Keeps
+    /// `detached_active > 0` until the atomic guard drops so no concurrent GIL
+    /// thread can take the untracked fast path.
     #[inline(always)]
     pub(crate) fn write_gil<'a>(
         self: &'a Arc<Self>,
@@ -594,7 +645,8 @@ impl<T> DocLock<T> {
     /// `detached_active == 0` (neither can release the GIL). Otherwise marks
     /// both documents detached up front and acquires tracked atomic guards so
     /// an earlier guard is never left untracked if the second lock releases the
-    /// GIL while waiting.
+    /// GIL while waiting. Nested contended acquisitions that violate the global
+    /// ascending lock order fail fast with `RuntimeError`.
     #[inline]
     pub(crate) fn lock_read_write_gil<'a>(
         py: Python<'a>,
@@ -616,10 +668,10 @@ impl<T> DocLock<T> {
         let d_dst = DocLock::enter_detached(dst, py);
         if Arc::as_ptr(dst) < Arc::as_ptr(src) {
             let d = DocLock::write_gil_with_detached(d_dst, py)?;
-            let s = DocLock::read_gil_with_detached(d_src, py);
+            let s = DocLock::read_gil_with_detached(d_src, py)?;
             Ok((s, d))
         } else {
-            let s = DocLock::read_gil_with_detached(d_src, py);
+            let s = DocLock::read_gil_with_detached(d_src, py)?;
             let d = DocLock::write_gil_with_detached(d_dst, py)?;
             Ok((s, d))
         }
@@ -627,41 +679,52 @@ impl<T> DocLock<T> {
 
     /// Lock two distinct documents for reading in canonical `Arc` address order
     /// while holding the GIL, using tracked atomic guards whenever either
-    /// document has `detached_active > 0`.
+    /// document has `detached_active > 0`. Nested contended acquisitions that
+    /// violate the global ascending lock order fail fast with `RuntimeError`.
     #[inline]
     pub(crate) fn lock_two_read_gil<'a>(
         py: Python<'a>,
         a: &'a Arc<Self>,
         b: &'a Arc<Self>,
-    ) -> (DocReadGuard<'a, T>, DocReadGuard<'a, T>)
+    ) -> PyResult<(DocReadGuard<'a, T>, DocReadGuard<'a, T>)>
     where
         T: Send + Sync,
     {
         if a.detached_active.load(Ordering::Acquire) == 0
             && b.detached_active.load(Ordering::Acquire) == 0
         {
-            return (DocReadGuard::fast(a), DocReadGuard::fast(b));
+            return Ok((DocReadGuard::fast(a), DocReadGuard::fast(b)));
         }
         let d_a = DocLock::enter_detached(a, py);
         let d_b = DocLock::enter_detached(b, py);
         if Arc::as_ptr(b) < Arc::as_ptr(a) {
-            let gb = DocLock::read_gil_with_detached(d_b, py);
-            let ga = DocLock::read_gil_with_detached(d_a, py);
-            (ga, gb)
+            let gb = DocLock::read_gil_with_detached(d_b, py)?;
+            let ga = DocLock::read_gil_with_detached(d_a, py)?;
+            Ok((ga, gb))
         } else {
-            let ga = DocLock::read_gil_with_detached(d_a, py);
-            let gb = DocLock::read_gil_with_detached(d_b, py);
-            (ga, gb)
+            let ga = DocLock::read_gil_with_detached(d_a, py)?;
+            let gb = DocLock::read_gil_with_detached(d_b, py)?;
+            Ok((ga, gb))
         }
     }
 
-    fn read_gil_with_detached<'a>(detached: DetachedDoc<T>, py: Python<'a>) -> DocReadGuard<'a, T>
+    fn read_gil_with_detached<'a>(
+        detached: DetachedDoc<T>,
+        py: Python<'a>,
+    ) -> PyResult<DocReadGuard<'a, T>>
     where
         T: Send + Sync,
     {
+        let addr = detached.arc.addr();
+        if current_thread_holds_lock(addr) == Some(true) {
+            return Err(PyRuntimeError::new_err(REENTRANT_WRITE_ERR));
+        }
         let detached = if detached.arc.try_lock_read_atomic_raw() {
             detached
         } else {
+            if !can_block_for_lock(addr) {
+                return Err(PyRuntimeError::new_err(NESTED_LOCK_ORDER_ERR));
+            }
             py.detach(move || {
                 detached.arc.lock_read_slow_raw();
                 detached
@@ -669,12 +732,12 @@ impl<T> DocLock<T> {
         };
         let ptr = Arc::as_ptr(&detached.arc);
         record_lock_held(ptr as usize, false);
-        DocReadGuard {
+        Ok(DocReadGuard {
             lock: ptr,
             _detached: Some(detached),
             atomic: true,
             _marker: PhantomData,
-        }
+        })
     }
 
     fn write_gil_with_detached<'a>(
@@ -684,12 +747,16 @@ impl<T> DocLock<T> {
     where
         T: Send + Sync,
     {
-        if current_thread_holds_lock(detached.arc.addr()).is_some() {
+        let addr = detached.arc.addr();
+        if current_thread_holds_lock(addr).is_some() {
             return Err(PyRuntimeError::new_err(REENTRANT_WRITE_ERR));
         }
         let detached = if detached.arc.try_lock_write_atomic_raw() {
             detached
         } else {
+            if !can_block_for_lock(addr) {
+                return Err(PyRuntimeError::new_err(NESTED_LOCK_ORDER_ERR));
+            }
             py.detach(move || {
                 detached.arc.lock_write_slow_raw();
                 detached
@@ -721,34 +788,26 @@ impl<T> DocLock<T> {
         // lock (e.g. a `_stream_c14n` callback reading the document): bypass
         // `WRITER_WAITING` so a waiting writer on another thread cannot
         // deadlock the callback.
-        if current_thread_holds_lock(self.addr()) == Some(false) {
-            loop {
-                let s = self.state.load(Ordering::Relaxed);
-                if s >= 0 && (s & READER_MASK) < READER_MASK {
-                    if self
-                        .state
-                        .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
-                        .is_ok()
-                    {
-                        return true;
-                    }
-                    continue;
+        let reentrant = current_thread_holds_lock(self.addr()) == Some(false);
+        loop {
+            let s = self.state.load(Ordering::Relaxed);
+            if s >= 0 && (reentrant || (s & WRITER_WAITING) == 0) && (s & READER_MASK) < READER_MASK
+            {
+                if self
+                    .state
+                    .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return true;
                 }
-                return false;
+                continue;
             }
+            return false;
         }
-        let s = self.state.load(Ordering::Relaxed);
-        s >= 0
-            && (s & WRITER_WAITING) == 0
-            && (s & READER_MASK) < READER_MASK
-            && self
-                .state
-                .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
     }
 
-    /// Acquire a read guard using the atomic lock (internal; callers use
-    /// `read_gil` or `DetachedDoc::read`).
+    /// Acquire a read guard using the atomic lock (used by unit tests).
+    #[cfg(test)]
     #[inline]
     fn lock_read_atomic(&self) -> DocReadGuard<'_, T> {
         if !self.try_lock_read_atomic_raw() {
@@ -801,8 +860,8 @@ impl<T> DocLock<T> {
             .is_ok()
     }
 
-    /// Acquire a write guard using the atomic lock (internal; callers use
-    /// `write_gil` or `DetachedDoc::try_write`).
+    /// Acquire a write guard using the atomic lock (used by unit tests).
+    #[cfg(test)]
     #[inline]
     fn lock_write_atomic(&self) -> DocWriteGuard<'_, T> {
         if !self.try_lock_write_atomic_raw() {
@@ -1263,5 +1322,132 @@ mod tests {
         let expected = std::str::from_utf8(&mixed).unwrap_err().valid_up_to();
         let actual = validate_utf8_fast(&mixed).unwrap_err().valid_up_to();
         assert_eq!(actual, expected);
+    }
+
+    fn detached_for_test<T>(arc: &Arc<DocLock<T>>) -> DetachedDoc<T> {
+        arc.detached_active.fetch_add(1, Ordering::AcqRel);
+        DetachedDoc {
+            arc: Arc::clone(arc),
+        }
+    }
+
+    /// Regression test: nested out-of-order acquisitions fail fast when
+    /// contended (preventing cross-document deadlocks) but still succeed
+    /// immediately when uncontended.
+    #[test]
+    fn doc_lock_nested_out_of_order_contended_fails_fast() {
+        let a = Arc::new(DocLock::new(1usize));
+        let b = Arc::new(DocLock::new(2usize));
+        let (low, high) = if Arc::as_ptr(&a) < Arc::as_ptr(&b) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+
+        // Uncontended out-of-order nested read and write both succeed immediately.
+        {
+            let d_high = detached_for_test(&high);
+            let _gh = d_high.try_read().expect("uncontended high read");
+            let d_low = detached_for_test(&low);
+            {
+                let gl = d_low.try_read().expect("uncontended out-of-order read");
+                assert_eq!(*gl, 1);
+            }
+            {
+                let mut gl = d_low.try_write().expect("uncontended out-of-order write");
+                *gl = 10;
+            }
+        }
+
+        // Contended out-of-order write fails fast when another thread reads `low`.
+        let low_bg = Arc::clone(&low);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let reader_thread = std::thread::spawn(move || {
+            let d = detached_for_test(&low_bg);
+            let _g = d.try_read().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        {
+            let d_high = detached_for_test(&high);
+            let _gh = d_high.try_read().unwrap();
+            let d_low = detached_for_test(&low);
+            let err = d_low
+                .try_write()
+                .err()
+                .expect("contended out-of-order write must fail fast");
+            assert_eq!(err, NESTED_LOCK_ORDER_ERR);
+        }
+        let _ = release_tx.send(());
+        reader_thread.join().unwrap();
+
+        // Contended out-of-order read fails fast when another thread writes `low`.
+        let low_bg2 = Arc::clone(&low);
+        let (locked_tx2, locked_rx2) = std::sync::mpsc::channel();
+        let (release_tx2, release_rx2) = std::sync::mpsc::channel();
+        let writer_thread = std::thread::spawn(move || {
+            let d = detached_for_test(&low_bg2);
+            let _g = d.try_write().unwrap();
+            let _ = locked_tx2.send(());
+            let _ = release_rx2.recv();
+        });
+        locked_rx2.recv().unwrap();
+        {
+            let d_high = detached_for_test(&high);
+            let _gh = d_high.try_read().unwrap();
+            let d_low = detached_for_test(&low);
+            let err = d_low
+                .try_read()
+                .err()
+                .expect("contended out-of-order read must fail fast");
+            assert_eq!(err, NESTED_LOCK_ORDER_ERR);
+        }
+        let _ = release_tx2.send(());
+        writer_thread.join().unwrap();
+    }
+
+    /// Regression test: two threads holding opposite read locks and trying to
+    /// acquire write access to each other's lock never deadlock: the ascending
+    /// thread waits safely while the descending thread fails fast and unwinds.
+    #[test]
+    fn doc_lock_two_thread_opposite_nested_write_never_deadlocks() {
+        let a = Arc::new(DocLock::new(0usize));
+        let b = Arc::new(DocLock::new(0usize));
+        let (low, high) = if Arc::as_ptr(&a) < Arc::as_ptr(&b) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let low1 = Arc::clone(&low);
+        let high1 = Arc::clone(&high);
+        let bar1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            let dl = detached_for_test(&low1);
+            let _gl = dl.try_read().unwrap();
+            bar1.wait();
+            let dh = detached_for_test(&high1);
+            let mut gh = dh.try_write().expect("ascending nested write must succeed");
+            *gh = 77;
+        });
+
+        let low2 = Arc::clone(&low);
+        let high2 = Arc::clone(&high);
+        let bar2 = Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            let dh = detached_for_test(&high2);
+            let _gh = dh.try_read().unwrap();
+            bar2.wait();
+            let dl = detached_for_test(&low2);
+            dl.try_write().err()
+        });
+
+        t1.join().expect("ascending thread completed");
+        let t2_err = t2.join().expect("descending thread completed");
+        assert_eq!(t2_err, Some(NESTED_LOCK_ORDER_ERR));
+        assert_eq!(*high.lock_read_atomic(), 77);
     }
 }

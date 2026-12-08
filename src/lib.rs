@@ -127,13 +127,18 @@ fn lock_src_read_dst_write_gil<'a>(
     DocLock::lock_read_write_gil(py, src, dst)
 }
 
+#[inline]
+fn lock_err_to_pyerr(msg: &'static str) -> PyErr {
+    PyRuntimeError::new_err(msg)
+}
+
 /// Lock two distinct documents in global `Arc` address order (read + read) under GIL.
 #[inline]
 fn lock_two_read_gil<'a>(
     py: Python<'a>,
     a: &'a SharedDoc,
     b: &'a SharedDoc,
-) -> (DocReadGuard<'a, OwnedDoc>, DocReadGuard<'a, OwnedDoc>) {
+) -> PyResult<(DocReadGuard<'a, OwnedDoc>, DocReadGuard<'a, OwnedDoc>)> {
     DocLock::lock_two_read_gil(py, a, b)
 }
 
@@ -739,7 +744,7 @@ impl Node {
     /// "comment", "processing_instruction", "cdata", or "attribute".
     #[getter]
     fn kind(&self, py: Python<'_>) -> PyResult<&'static str> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         match guard.doc().node_kind_tag_of(self.id) {
             Some(NodeKindTag::Document) => Ok("document"),
             Some(NodeKindTag::Element) => Ok("element"),
@@ -755,7 +760,7 @@ impl Node {
     /// The tag name (QName) for element nodes, or None for other node kinds.
     #[getter]
     fn tag(&self, py: Python<'_>) -> PyResult<Option<QName>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard
             .doc()
             .element_qname_parts(self.id)
@@ -769,7 +774,7 @@ impl Node {
     /// The element's tag in Clark `{uri}local` notation, built natively, or
     /// None for non-element nodes.
     fn clark_tag(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard
             .doc()
             .element_qname_parts(self.id)
@@ -782,14 +787,14 @@ impl Node {
     /// The text content for text/comment/cdata nodes, or None.
     #[getter]
     fn text(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard.doc().text_content(self.id).map(|s| s.to_string()))
     }
 
     /// Recursively collected text content of this node and all descendants.
     #[getter]
     fn text_content(&self, py: Python<'_>) -> PyResult<String> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard.doc().text_content_deep(self.id))
     }
 
@@ -798,21 +803,21 @@ impl Node {
     /// kind.
     #[getter]
     fn attribute_value(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard.doc().attribute_value(self.id).map(str::to_string))
     }
 
     /// The text of the first Text or CDATA child, or None.
     #[getter]
     fn element_text(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard.doc().element_text(self.id).map(|s| s.to_string()))
     }
 
     /// The list of attributes for element nodes.
     #[getter]
     fn attributes(&self, py: Python<'_>) -> PyResult<Vec<Attribute>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         match guard.doc().element(self.id) {
             Some(el) => Ok(el.attributes.iter().map(Attribute::from_uattr).collect()),
             None => Ok(Vec::new()),
@@ -827,7 +832,7 @@ impl Node {
         name: &str,
         namespace_uri: Option<&str>,
     ) -> PyResult<Option<String>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         match namespace_uri {
             Some(ns) => Ok(guard
                 .doc()
@@ -848,7 +853,7 @@ impl Node {
         name: &str,
         namespace_uri: Option<&str>,
     ) -> PyResult<Option<String>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard
             .doc()
             .get_attribute_exact(self.id, namespace_uri, name)
@@ -909,7 +914,7 @@ impl Node {
     /// The parent node, or None for the root.
     #[getter]
     fn parent(&self, py: Python<'_>) -> PyResult<Option<Node>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard.doc().parent(self.id).map(|pid| Node {
             doc: Arc::clone(&self.doc),
             id: pid,
@@ -919,7 +924,7 @@ impl Node {
     /// The child nodes of this node.
     #[getter]
     fn children(&self, py: Python<'_>) -> PyResult<Vec<Node>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard
             .doc()
             .children(self.id)
@@ -934,7 +939,7 @@ impl Node {
     /// The children lxml treats as element content: elements, comments and
     /// processing instructions, in document order.
     fn content_children(&self, py: Python<'_>) -> PyResult<Vec<Node>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         let mut ids = Vec::new();
         guard.doc().content_children_ids(self.id, &mut ids);
         Ok(ids
@@ -949,19 +954,19 @@ impl Node {
     /// The number of content children (elements, comments and processing
     /// instructions), counted natively without materialising any `Node`.
     fn content_child_count(&self, py: Python<'_>) -> PyResult<usize> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard.doc().content_child_count(self.id))
     }
 
     /// The element's leading text/CDATA run as a single string (etree `.text`).
     fn leading_text_run(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(leading_text_run_detached(guard.doc(), self.id))
     }
 
     /// The element's trailing text/CDATA run as a single string (etree `.tail`).
     fn tail_text_run(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         let doc = guard.doc();
         let mut out: Option<String> = None;
         let mut sib = doc.next_sibling(self.id);
@@ -995,7 +1000,7 @@ impl Node {
     /// The first child node, or None.
     #[getter]
     fn first_child(&self, py: Python<'_>) -> PyResult<Option<Node>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard.doc().first_child(self.id).map(|cid| Node {
             doc: Arc::clone(&self.doc),
             id: cid,
@@ -1005,7 +1010,7 @@ impl Node {
     /// The last child node, or None.
     #[getter]
     fn last_child(&self, py: Python<'_>) -> PyResult<Option<Node>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard.doc().last_child(self.id).map(|cid| Node {
             doc: Arc::clone(&self.doc),
             id: cid,
@@ -1015,7 +1020,7 @@ impl Node {
     /// The next sibling node, or None.
     #[getter]
     fn next_sibling(&self, py: Python<'_>) -> PyResult<Option<Node>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard.doc().next_sibling(self.id).map(|sid| Node {
             doc: Arc::clone(&self.doc),
             id: sid,
@@ -1025,7 +1030,7 @@ impl Node {
     /// The previous sibling node, or None.
     #[getter]
     fn previous_sibling(&self, py: Python<'_>) -> PyResult<Option<Node>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard.doc().previous_sibling(self.id).map(|sid| Node {
             doc: Arc::clone(&self.doc),
             id: sid,
@@ -1035,7 +1040,7 @@ impl Node {
     /// The namespace declarations on this element as (prefix, uri) pairs.
     #[getter]
     fn namespace_declarations(&self, py: Python<'_>) -> PyResult<Vec<(Option<String>, String)>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         let mut out = Vec::new();
         guard.doc().for_each_ns_decl(self.id, |p, u| {
             let prefix = if p.is_empty() {
@@ -1050,7 +1055,7 @@ impl Node {
 
     /// In-scope namespace declarations for this element, outermost first.
     fn nsmap(&self, py: Python<'_>) -> PyResult<Vec<(Option<String>, String)>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         let doc = guard.doc();
         let mut chain: Vec<NodeId> = Vec::new();
         let mut cur = Some(self.id);
@@ -1104,21 +1109,21 @@ impl Node {
     /// The content of a Comment node, or None for other node kinds.
     #[getter]
     fn comment_text(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard.doc().comment_text(self.id).map(str::to_string))
     }
 
     /// The target of a ProcessingInstruction node, or None for other kinds.
     #[getter]
     fn pi_target(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard.doc().pi_parts(self.id).map(|(t, _)| t.to_string()))
     }
 
     /// The data of a ProcessingInstruction node, or None.
     #[getter]
     fn pi_data(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard
             .doc()
             .pi_parts(self.id)
@@ -1175,7 +1180,7 @@ impl Node {
     /// The line number of this node in the source document (1-based).
     #[getter]
     fn line(&self, py: Python<'_>) -> PyResult<usize> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         let byte_pos = match guard.doc().node_range(self.id) {
             Some(r) => r.start,
             None => return Ok(1),
@@ -1193,7 +1198,7 @@ impl Node {
     /// The column number of this node in the source document (1-based).
     #[getter]
     fn column(&self, py: Python<'_>) -> PyResult<usize> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         let byte_pos = match guard.doc().node_range(self.id) {
             Some(r) => r.start,
             None => return Ok(1),
@@ -1211,14 +1216,14 @@ impl Node {
     /// The byte range (start, end) of this node in the original source, or None.
     #[getter]
     fn source_range(&self, py: Python<'_>) -> PyResult<Option<(usize, usize)>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard.doc().node_range(self.id).map(|r| (r.start, r.end)))
     }
 
     /// The original source text of this node, or None.
     #[getter]
     fn source(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         match guard.doc().node_range(self.id) {
             Some(range) if range.end <= guard.input().len() => {
                 Ok(Some(guard.input()[range].to_string()))
@@ -1231,10 +1236,11 @@ impl Node {
     fn to_xml(&self, py: Python<'_>) -> PyResult<String> {
         let detached = DocLock::enter_detached(&self.doc, py);
         let id = self.id;
-        Ok(py.detach(move || {
-            let guard = detached.read();
-            guard.doc().node_to_xml(id)
-        }))
+        py.detach(move || {
+            let guard = detached.try_read()?;
+            Ok(guard.doc().node_to_xml(id))
+        })
+        .map_err(lock_err_to_pyerr)
     }
 
     /// Serialize this node and its subtree to XML with formatting options.
@@ -1248,10 +1254,11 @@ impl Node {
         let opts = make_write_options(indent, expand_empty_elements, false);
         let detached = DocLock::enter_detached(&self.doc, py);
         let id = self.id;
-        Ok(py.detach(move || {
-            let guard = detached.read();
-            guard.doc().node_to_xml_with_options(id, &opts)
-        }))
+        py.detach(move || {
+            let guard = detached.try_read()?;
+            Ok(guard.doc().node_to_xml_with_options(id, &opts))
+        })
+        .map_err(lock_err_to_pyerr)
     }
 
     /// Serialize this node standalone (with inherited ancestor namespaces).
@@ -1263,7 +1270,7 @@ impl Node {
         expand_empty_elements: bool,
     ) -> PyResult<Bound<'py, PyString>> {
         let opts = make_write_options(indent, expand_empty_elements, false);
-        self.serialize_standalone_bytes_into_scratch(py, &opts, false);
+        self.serialize_standalone_bytes_into_scratch(py, &opts, false)?;
         Ok(SERIALIZE_SCRATCH_BYTES.with(|cell| {
             let mut buf = cell.borrow_mut();
             // SAFETY: `write_node_standalone_bytes` writes valid UTF-8.
@@ -1284,7 +1291,7 @@ impl Node {
         ascii: bool,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let opts = make_write_options(indent, expand_empty_elements, false);
-        self.serialize_standalone_bytes_into_scratch(py, &opts, ascii);
+        self.serialize_standalone_bytes_into_scratch(py, &opts, ascii)?;
         Ok(SERIALIZE_SCRATCH_BYTES.with(|cell| {
             let mut buf = cell.borrow_mut();
             let out = PyBytes::new(py, &buf);
@@ -1301,7 +1308,7 @@ impl Node {
         py: Python<'_>,
         inherited_default: Option<&str>,
     ) -> PyResult<bool> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(has_bare_name_under_default_ns_doc(
             guard.doc(),
             self.id,
@@ -1311,7 +1318,7 @@ impl Node {
 
     /// Find descendant elements by local tag name.
     fn get_elements_by_tag_name(&self, py: Python<'_>, name: &str) -> PyResult<Vec<Node>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard
             .doc()
             .get_elements_by_tag_name(name)
@@ -1330,7 +1337,7 @@ impl Node {
         namespace_uri: &str,
         name: &str,
     ) -> PyResult<Vec<Node>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard
             .doc()
             .get_elements_by_tag_name_ns(namespace_uri, name)
@@ -1349,7 +1356,7 @@ impl Node {
         namespace_uri: &str,
         local_name: &str,
     ) -> PyResult<Option<Node>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard
             .doc()
             .first_child_element_by_name_ns(self.id, namespace_uri, local_name)
@@ -1366,7 +1373,7 @@ impl Node {
         namespace_uri: &str,
         local_name: &str,
     ) -> PyResult<Vec<Node>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard
             .doc()
             .child_elements_by_name_ns(self.id, namespace_uri, local_name)
@@ -1385,7 +1392,7 @@ impl Node {
         namespace_uri: &str,
         local_name: &str,
     ) -> PyResult<bool> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard
             .doc()
             .element_qname_parts(self.id)
@@ -1393,7 +1400,7 @@ impl Node {
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         let doc = guard.doc();
         match doc.node_kind_tag_of(self.id) {
             Some(NodeKindTag::Element) => {
@@ -1439,13 +1446,13 @@ impl Node {
 
     /// Number of child nodes.
     fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(guard.doc().children_count(self.id))
     }
 
     /// Iterate over child nodes.
     fn __iter__(&self, py: Python<'_>) -> PyResult<NodeIterator> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         let children: Vec<NodeId> = guard.doc().children(self.id);
         Ok(NodeIterator {
             doc: Arc::clone(&self.doc),
@@ -1456,7 +1463,7 @@ impl Node {
 
     /// Get a child node by index.
     fn __getitem__(&self, py: Python<'_>, index: isize) -> PyResult<Node> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         let children = guard.doc().children(self.id);
         let len = children.len() as isize;
         let idx = if index < 0 { len + index } else { index };
@@ -1697,6 +1704,14 @@ impl ElementBase {
     }
 
     #[inline(always)]
+    fn snapshot_holder_and_id(&self, py: Python<'_>) -> (Py<DocHolderBase>, NodeId) {
+        (
+            self.holder_py().clone_ref(py),
+            NodeId::new(self.node_id.get()),
+        )
+    }
+
+    #[inline(always)]
     fn shared_doc(&self) -> SharedDoc {
         Arc::clone(&self.holder_ref().shared)
     }
@@ -1710,10 +1725,9 @@ impl ElementBase {
     }
 
     fn sibling_proxy(&self, py: Python<'_>, next: bool) -> PyResult<Option<Py<PyAny>>> {
-        let h_py = self.holder_py();
+        let (holder, id) = self.snapshot_holder_and_id(py);
         let sibling = {
-            let guard = h_py.get().shared.read_gil(py);
-            let id = NodeId::new(self.node_id.get());
+            let guard = holder.get().shared.read_gil(py)?;
             if next {
                 guard.doc().next_content_sibling(id)
             } else {
@@ -1721,9 +1735,9 @@ impl ElementBase {
             }
         };
         match sibling {
-            Some(id) => Ok(Some(DocHolderBase::proxy_for_id(
-                h_py.bind(py),
-                id.index(),
+            Some(sid) => Ok(Some(DocHolderBase::proxy_for_id(
+                holder.bind(py),
+                sid.index(),
             )?)),
             None => Ok(None),
         }
@@ -1782,11 +1796,10 @@ impl ElementBase {
         self.node_id.set(value);
     }
 
-    fn __len__(&self, py: Python<'_>) -> usize {
-        let guard = self.holder_ref().shared.read_gil(py);
-        guard
-            .doc()
-            .content_child_count(NodeId::new(self.node_id.get()))
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        let (holder, id) = self.snapshot_holder_and_id(py);
+        let guard = holder.get().shared.read_gil(py)?;
+        Ok(guard.doc().content_child_count(id))
     }
 
     /// Element tag in Clark `{uri}local` notation (or Comment/PI factory).
@@ -1794,10 +1807,10 @@ impl ElementBase {
     fn get_tag(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let missed: Option<(u16, Option<String>, String)>;
         let mut non_element_kind = 0u8;
-        let h_ref = self.holder_ref();
+        let (holder, id) = self.snapshot_holder_and_id(py);
+        let h_ref = holder.get();
         {
-            let id = NodeId::new(self.node_id.get());
-            let guard = h_ref.shared.read_gil(py);
+            let guard = h_ref.shared.read_gil(py)?;
             let doc = guard.doc();
             if let Some((ns_id, ns, local)) = doc.element_ns_id_and_local(id) {
                 if let Some(s) = h_ref.lookup_tag_fast(py, ns_id, ns, local) {
@@ -1834,9 +1847,9 @@ impl ElementBase {
     /// Leading text/CDATA run (or Comment/PI body), single-lock zero-materialization.
     #[getter(text)]
     fn get_text(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let guard = self.holder_ref().shared.read_gil(py);
+        let (holder, id) = self.snapshot_holder_and_id(py);
+        let guard = holder.get().shared.read_gil(py)?;
         let doc = guard.doc();
-        let id = NodeId::new(self.node_id.get());
         match doc.node_kind_tag_of(id) {
             Some(NodeKindTag::Element) => {
                 let Some(fc) = doc.first_child(id) else {
@@ -1883,9 +1896,9 @@ impl ElementBase {
     /// Trailing text/CDATA run, single-lock zero-materialization.
     #[getter(tail)]
     fn get_tail(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let guard = self.holder_ref().shared.read_gil(py);
+        let (holder, id) = self.snapshot_holder_and_id(py);
+        let guard = holder.get().shared.read_gil(py)?;
         let doc = guard.doc();
-        let id = NodeId::new(self.node_id.get());
         let Some(first_sib) = doc.next_sibling(id) else {
             return Ok(py.None());
         };
@@ -1918,9 +1931,8 @@ impl ElementBase {
     /// Remove all subelements, attributes, and text (and optionally tail) from this element.
     #[pyo3(signature = (*, keep_tail=false))]
     fn clear(&self, py: Python<'_>, keep_tail: bool) -> PyResult<()> {
-        let doc = self.shared_doc();
-        let id = NodeId::new(self.node_id.get());
-        let mut guard = doc.write_gil(py)?;
+        let (holder, id) = self.snapshot_holder_and_id(py);
+        let mut guard = holder.get().shared.write_gil(py)?;
         guard.with_doc_mut(|_input, doc| clear_element_contents(doc, id, keep_tail));
         Ok(())
     }
@@ -1937,22 +1949,20 @@ impl ElementBase {
             let s = pystr_as_str(py, key_str)?;
             let (ns, local) =
                 validate_key_borrowed(s, validate_ncname, check_xml_string_compatible)?;
-            let guard = self.holder_ref().shared.read_gil(py);
-            return match guard
-                .doc()
-                .get_attribute_exact(NodeId::new(self.node_id.get()), ns, local)
-            {
+            let (holder, id) = self.snapshot_holder_and_id(py);
+            let guard = holder.get().shared.read_gil(py)?;
+            return match guard.doc().get_attribute_exact(id, ns, local) {
                 Some(v) => Ok(PyString::new(py, v).into_any().unbind()),
                 None => Ok(default.unwrap_or_else(|| py.None())),
             };
         }
         let (ns, local) = split_etree_key_py(&key)?;
-        let guard = self.holder_ref().shared.read_gil(py);
-        match guard.doc().get_attribute_exact(
-            NodeId::new(self.node_id.get()),
-            ns.as_deref(),
-            &local,
-        ) {
+        let (holder, id) = self.snapshot_holder_and_id(py);
+        let guard = holder.get().shared.read_gil(py)?;
+        match guard
+            .doc()
+            .get_attribute_exact(id, ns.as_deref(), &local)
+        {
             Some(v) => Ok(PyString::new(py, v).into_any().unbind()),
             None => Ok(default.unwrap_or_else(|| py.None())),
         }
@@ -1960,64 +1970,61 @@ impl ElementBase {
 
     /// Return attribute names in document order, in Clark notation.
     fn keys(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        let guard = self.holder_ref().shared.read_gil(py);
+        let (holder, id) = self.snapshot_holder_and_id(py);
+        let guard = holder.get().shared.read_gil(py)?;
         let list = PyList::empty(py);
         let mut buf = String::new();
-        guard
-            .doc()
-            .for_each_attribute(NodeId::new(self.node_id.get()), |ns, local, _| {
-                let s = match ns {
-                    Some(uri) if !uri.is_empty() => {
-                        buf.clear();
-                        buf.push('{');
-                        buf.push_str(uri);
-                        buf.push('}');
-                        buf.push_str(local);
-                        PyString::new(py, &buf)
-                    }
-                    _ => PyString::new(py, local),
-                };
-                let _ = list.append(s);
-            });
+        guard.doc().for_each_attribute(id, |ns, local, _| {
+            let s = match ns {
+                Some(uri) if !uri.is_empty() => {
+                    buf.clear();
+                    buf.push('{');
+                    buf.push_str(uri);
+                    buf.push('}');
+                    buf.push_str(local);
+                    PyString::new(py, &buf)
+                }
+                _ => PyString::new(py, local),
+            };
+            let _ = list.append(s);
+        });
         Ok(list.unbind())
     }
 
     /// Return attribute values in document order.
     fn values(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        let guard = self.holder_ref().shared.read_gil(py);
+        let (holder, id) = self.snapshot_holder_and_id(py);
+        let guard = holder.get().shared.read_gil(py)?;
         let list = PyList::empty(py);
-        guard
-            .doc()
-            .for_each_attribute(NodeId::new(self.node_id.get()), |_, _, val| {
-                let _ = list.append(PyString::new(py, val));
-            });
+        guard.doc().for_each_attribute(id, |_, _, val| {
+            let _ = list.append(PyString::new(py, val));
+        });
         Ok(list.unbind())
     }
 
     /// Return `(name, value)` attribute pairs in document order.
     fn items(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        let guard = self.holder_ref().shared.read_gil(py);
+        let (holder, id) = self.snapshot_holder_and_id(py);
+        let guard = holder.get().shared.read_gil(py)?;
         let list = PyList::empty(py);
         let mut buf = String::new();
-        guard
-            .doc()
-            .for_each_attribute(NodeId::new(self.node_id.get()), |ns, local, val| {
-                let k = match ns {
-                    Some(uri) if !uri.is_empty() => {
-                        buf.clear();
-                        buf.push('{');
-                        buf.push_str(uri);
-                        buf.push('}');
-                        buf.push_str(local);
-                        PyString::new(py, &buf)
-                    }
-                    _ => PyString::new(py, local),
-                };
-                let v = PyString::new(py, val);
-                if let Ok(pair) = PyTuple::new(py, [k.as_any(), v.as_any()]) {
-                    let _ = list.append(pair);
+        guard.doc().for_each_attribute(id, |ns, local, val| {
+            let k = match ns {
+                Some(uri) if !uri.is_empty() => {
+                    buf.clear();
+                    buf.push('{');
+                    buf.push_str(uri);
+                    buf.push('}');
+                    buf.push_str(local);
+                    PyString::new(py, &buf)
                 }
-            });
+                _ => PyString::new(py, local),
+            };
+            let v = PyString::new(py, val);
+            if let Ok(pair) = PyTuple::new(py, [k.as_any(), v.as_any()]) {
+                let _ = list.append(pair);
+            }
+        });
         Ok(list.unbind())
     }
 
@@ -2029,13 +2036,14 @@ impl ElementBase {
         let shared = self.shared_doc();
         let start = NodeId::new(self.node_id.get());
         let detached = DocLock::enter_detached(&shared, py);
-        Ok(py.detach(move || {
-            let guard = detached.read();
+        py.detach(move || {
+            let guard = detached.try_read()?;
             let (mode, ns, local) = filter.as_scan_args();
-            guard
+            Ok(guard
                 .doc()
-                .count_descendants_matching(start, mode, ns, local)
-        }))
+                .count_descendants_matching(start, mode, ns, local))
+        })
+        .map_err(lock_err_to_pyerr)
     }
 
     /// Return `True` if this element or any descendant matches `tag`, stopping
@@ -2046,15 +2054,16 @@ impl ElementBase {
         let shared = self.shared_doc();
         let start = NodeId::new(self.node_id.get());
         let detached = DocLock::enter_detached(&shared, py);
-        Ok(py.detach(move || {
-            let guard = detached.read();
+        py.detach(move || {
+            let guard = detached.try_read()?;
             let (mode, ns, local) = filter.as_scan_args();
             let mut one = Vec::with_capacity(1);
             guard
                 .doc()
                 .scan_descendants_matching(start, mode, ns, local, 1, &mut one);
-            !one.is_empty()
-        }))
+            Ok(!one.is_empty())
+        })
+        .map_err(lock_err_to_pyerr)
     }
 
     /// Sum integer values of attribute `key` across matching elements in this
@@ -2073,7 +2082,7 @@ impl ElementBase {
         let start = NodeId::new(self.node_id.get());
         let detached = DocLock::enter_detached(&shared, py);
         py.detach(move || {
-            let guard = detached.read();
+            let guard = detached.try_read().map_err(BulkScanError::Runtime)?;
             sum_int_attr_detached(guard.doc(), start, &filter, attr_ns.as_deref(), &attr_local)
         })
         .map_err(BulkScanError::into_pyerr)
@@ -2093,10 +2102,17 @@ impl ElementBase {
         let shared = self.shared_doc();
         let start = NodeId::new(self.node_id.get());
         let detached = DocLock::enter_detached(&shared, py);
-        Ok(py.detach(move || {
-            let guard = detached.read();
-            collect_attr_detached(guard.doc(), start, &filter, attr_ns.as_deref(), &attr_local)
-        }))
+        py.detach(move || {
+            let guard = detached.try_read()?;
+            Ok(collect_attr_detached(
+                guard.doc(),
+                start,
+                &filter,
+                attr_ns.as_deref(),
+                &attr_local,
+            ))
+        })
+        .map_err(lock_err_to_pyerr)
     }
 
     /// Collect stripped leading `.text` values from matching nodes in document
@@ -2111,10 +2127,11 @@ impl ElementBase {
         let shared = self.shared_doc();
         let start = NodeId::new(self.node_id.get());
         let detached = DocLock::enter_detached(&shared, py);
-        Ok(py.detach(move || {
-            let guard = detached.read();
-            collect_text_detached(guard.doc(), start, &filter)
-        }))
+        py.detach(move || {
+            let guard = detached.try_read()?;
+            Ok(collect_text_detached(guard.doc(), start, &filter))
+        })
+        .map_err(lock_err_to_pyerr)
     }
 
     /// Collect `(key_attr_or_None, [stripped_value_texts])` tuples for fixed
@@ -2136,9 +2153,9 @@ impl ElementBase {
         let shared = self.shared_doc();
         let start = NodeId::new(self.node_id.get());
         let detached = DocLock::enter_detached(&shared, py);
-        Ok(py.detach(move || {
-            let guard = detached.read();
-            collect_grouped_text_detached(
+        py.detach(move || {
+            let guard = detached.try_read()?;
+            Ok(collect_grouped_text_detached(
                 guard.doc(),
                 start,
                 &group_filter,
@@ -2146,18 +2163,19 @@ impl ElementBase {
                 attr_ns.as_deref(),
                 &attr_local,
                 &value_filter,
-            )
-        }))
+            ))
+        })
+        .map_err(lock_err_to_pyerr)
     }
 
     /// Mapping of in-scope prefixes to URIs (None key = default namespace).
     #[getter(nsmap)]
     fn get_nsmap(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let h_ref = self.holder_ref();
-        let guard = h_ref.shared.read_gil(py);
+        let (holder, id) = self.snapshot_holder_and_id(py);
+        let h_ref = holder.get();
+        let guard = h_ref.shared.read_gil(py)?;
         let doc = guard.doc();
         let mut_gen = guard.mut_gen;
-        let id = NodeId::new(self.node_id.get());
 
         if doc.node_kind_tag_of(id) != Some(NodeKindTag::Element) {
             return Ok(PyDict::new(py).unbind());
@@ -2219,10 +2237,11 @@ impl ElementBase {
     /// The namespace prefix of this element's tag, or None.
     #[getter(prefix)]
     fn get_prefix(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let guard = self.holder_ref().shared.read_gil(py);
+        let (holder, id) = self.snapshot_holder_and_id(py);
+        let guard = holder.get().shared.read_gil(py)?;
         match guard
             .doc()
-            .element_qname_parts(NodeId::new(self.node_id.get()))
+            .element_qname_parts(id)
             .and_then(|(_, pfx, _)| pfx)
         {
             Some(p) => Ok(PyString::new(py, p).into_any().unbind()),
@@ -2233,8 +2252,8 @@ impl ElementBase {
     /// The 1-based source line of this element, or None for built nodes.
     #[getter(sourceline)]
     fn get_sourceline(&self, py: Python<'_>) -> PyResult<Option<usize>> {
-        let guard = self.holder_ref().shared.read_gil(py);
-        let id = NodeId::new(self.node_id.get());
+        let (holder, id) = self.snapshot_holder_and_id(py);
+        let guard = holder.get().shared.read_gil(py)?;
         let byte_pos = match guard.doc().node_range(id) {
             Some(r) => r.start,
             None => return Ok(Some(1)),
@@ -2261,11 +2280,10 @@ impl ElementBase {
     fn iter(&self, py: Python<'_>, tag: Option<Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
         let (mode, tag_obj, ns_end, local_start, owned_ns, owned_local) =
             parse_iter_tag(py, tag.as_ref())?;
-        let nid = self.node_id.get();
+        let (holder, id) = self.snapshot_holder_and_id(py);
         let (use_compact, compact_pos, compact_end, compact_ns_id, mut_gen) = {
-            let guard = self.holder_ref().shared.read_gil(py);
+            let guard = holder.get().shared.read_gil(py)?;
             let doc = guard.doc();
-            let id = NodeId::new(nid);
             if let Some((start, end)) = doc.compact_subtree_range(id) {
                 if mode == 2 {
                     let ns_str: Option<&str> = match &tag_obj {
@@ -2296,15 +2314,11 @@ impl ElementBase {
                 (false, 0, 0, COMPACT_NS_NONE, guard.mut_gen)
             }
         };
-        let stack = if use_compact {
-            Vec::new()
-        } else {
-            vec![NodeId::new(nid)]
-        };
+        let stack = if use_compact { Vec::new() } else { vec![id] };
         let it = Py::new(
             py,
             ProxyDescendantIterator {
-                holder: self.holder_py().clone_ref(py),
+                holder,
                 mode,
                 tag_obj,
                 ns_end,
@@ -2312,7 +2326,7 @@ impl ElementBase {
                 owned_ns,
                 owned_local,
                 state: UnsafeCell::new(DescIterState {
-                    root_id: NodeId::new(nid),
+                    root_id: id,
                     use_compact,
                     compact_pos,
                     compact_end,
@@ -2334,18 +2348,18 @@ impl ElementBase {
     }
 
     fn getparent(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let h_py = self.holder_py();
+        let (holder, id) = self.snapshot_holder_and_id(py);
         let parent_id = {
-            let guard = h_py.get().shared.read_gil(py);
+            let guard = holder.get().shared.read_gil(py)?;
             let doc = guard.doc();
-            match doc.parent(NodeId::new(self.node_id.get())) {
+            match doc.parent(id) {
                 Some(p) if doc.node_kind_tag_of(p) != Some(NodeKindTag::Document) => Some(p),
                 _ => None,
             }
         };
         match parent_id {
             Some(pid) => Ok(Some(DocHolderBase::proxy_for_id(
-                h_py.bind(py),
+                holder.bind(py),
                 pid.index(),
             )?)),
             None => Ok(None),
@@ -2363,18 +2377,17 @@ impl ElementBase {
     /// Native `__iter__`: returns singleton `EMPTY_ITER` for leaf elements
     /// (zero allocations!), else a frozen freelist-pooled `ProxyChildIterator`.
     fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let (holder, id) = self.snapshot_holder_and_id(py);
         let first = {
-            let guard = self.holder_ref().shared.read_gil(py);
-            guard
-                .doc()
-                .first_content_child(NodeId::new(self.node_id.get()))
+            let guard = holder.get().shared.read_gil(py)?;
+            guard.doc().first_content_child(id)
         };
         match first {
             None => empty_iter(py),
             Some(cid) => Ok(Py::new(
                 py,
                 ProxyChildIterator {
-                    holder: self.holder_py().clone_ref(py),
+                    holder,
                     next: Cell::new(Some(cid)),
                 },
             )?
@@ -2387,16 +2400,14 @@ impl ElementBase {
     }
 
     fn _children_proxies(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        let h_py = self.holder_py();
+        let (holder, id) = self.snapshot_holder_and_id(py);
         let ids = {
-            let guard = h_py.get().shared.read_gil(py);
+            let guard = holder.get().shared.read_gil(py)?;
             let mut ids = Vec::new();
-            guard
-                .doc()
-                .content_children_ids(NodeId::new(self.node_id.get()), &mut ids);
+            guard.doc().content_children_ids(id, &mut ids);
             ids
         };
-        let holder_bound = h_py.bind(py);
+        let holder_bound = holder.bind(py);
         let list = PyList::empty(py);
         for nid in ids {
             let proxy = DocHolderBase::proxy_for_id(holder_bound, nid.index())?;
@@ -2407,18 +2418,16 @@ impl ElementBase {
 
     /// Native scalar & slice indexing (`el[i]`, `el[:]`, `el[a:b:c]`).
     fn __getitem__(&self, py: Python<'_>, index: Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let h_py = self.holder_py();
+        let (holder, id) = self.snapshot_holder_and_id(py);
         if let Ok(slice) = index.cast::<PySlice>() {
             let ids = {
-                let guard = h_py.get().shared.read_gil(py);
+                let guard = holder.get().shared.read_gil(py)?;
                 let mut ids = Vec::new();
-                guard
-                    .doc()
-                    .content_children_ids(NodeId::new(self.node_id.get()), &mut ids);
+                guard.doc().content_children_ids(id, &mut ids);
                 ids
             };
             let indices = slice.indices(ids.len() as isize)?;
-            let holder_bound = h_py.bind(py);
+            let holder_bound = holder.bind(py);
             let list = PyList::empty(py);
             let mut i = indices.start;
             for _ in 0..indices.slicelength {
@@ -2430,12 +2439,11 @@ impl ElementBase {
         }
         let idx: isize = index.extract()?;
         let found = {
-            let guard = h_py.get().shared.read_gil(py);
+            let guard = holder.get().shared.read_gil(py)?;
             let doc = guard.doc();
-            let nid = NodeId::new(self.node_id.get());
             if idx >= 0 {
                 let mut rem = idx as usize;
-                let mut cur = doc.first_content_child(nid);
+                let mut cur = doc.first_content_child(id);
                 while let Some(c) = cur {
                     if rem == 0 {
                         break;
@@ -2446,7 +2454,7 @@ impl ElementBase {
                 cur
             } else {
                 let mut ids = Vec::new();
-                doc.content_children_ids(nid, &mut ids);
+                doc.content_children_ids(id, &mut ids);
                 let pos = ids.len() as isize + idx;
                 if pos >= 0 && (pos as usize) < ids.len() {
                     Some(ids[pos as usize])
@@ -2456,7 +2464,7 @@ impl ElementBase {
             }
         };
         match found {
-            Some(cid) => DocHolderBase::proxy_for_id(h_py.bind(py), cid.index()),
+            Some(cid) => DocHolderBase::proxy_for_id(holder.bind(py), cid.index()),
             None => Err(PyIndexError::new_err("list index out of range")),
         }
     }
@@ -2465,13 +2473,13 @@ impl ElementBase {
         let Ok(other) = element.cast::<ElementBase>() else {
             return Ok(false);
         };
-        let other_ref = other.get();
-        if self.holder_py().as_ptr() != other_ref.holder_py().as_ptr() {
+        let (self_holder, self_id) = self.snapshot_holder_and_id(py);
+        let (other_holder, other_id) = other.get().snapshot_holder_and_id(py);
+        if self_holder.as_ptr() != other_holder.as_ptr() {
             return Ok(false);
         }
-        let guard = self.holder_ref().shared.read_gil(py);
-        Ok(guard.doc().parent(NodeId::new(other_ref.node_id.get()))
-            == Some(NodeId::new(self.node_id.get())))
+        let guard = self_holder.get().shared.read_gil(py)?;
+        Ok(guard.doc().parent(other_id) == Some(self_id))
     }
 
     /// Native `__copy__` / `__deepcopy__`: O(1) Copy-on-Write for standalone
@@ -2649,12 +2657,12 @@ impl ElementBase {
         if namespaces.is_none() {
             if let Some(fp) = parse_fast_element_path(path) {
                 let cell = slf.get();
-                let h_py = cell.holder_py();
+                let (holder, id) = cell.snapshot_holder_and_id(py);
                 let found = {
-                    let guard = h_py.get().shared.read_gil(py);
+                    let guard = holder.get().shared.read_gil(py)?;
                     let mut out = Vec::with_capacity(1);
                     guard.doc().find_elements_by_tag_and_attr(
-                        NodeId::new(cell.node_id.get()),
+                        id,
                         fp.descendants,
                         fp.tag_wildcard,
                         fp.tag_ns,
@@ -2666,7 +2674,7 @@ impl ElementBase {
                     out.into_iter().next()
                 };
                 return match found {
-                    Some(nid) => DocHolderBase::proxy_for_id(h_py.bind(py), nid.index()),
+                    Some(nid) => DocHolderBase::proxy_for_id(holder.bind(py), nid.index()),
                     None => Ok(py.None()),
                 };
             }
@@ -2686,12 +2694,12 @@ impl ElementBase {
         if namespaces.is_none() {
             if let Some(fp) = parse_fast_element_path(path) {
                 let cell = slf.get();
-                let h_py = cell.holder_py();
+                let (holder, id) = cell.snapshot_holder_and_id(py);
                 let ids = {
-                    let guard = h_py.get().shared.read_gil(py);
+                    let guard = holder.get().shared.read_gil(py)?;
                     let mut out = Vec::new();
                     guard.doc().find_elements_by_tag_and_attr(
-                        NodeId::new(cell.node_id.get()),
+                        id,
                         fp.descendants,
                         fp.tag_wildcard,
                         fp.tag_ns,
@@ -2702,7 +2710,7 @@ impl ElementBase {
                     );
                     out
                 };
-                let holder_bound = h_py.bind(py);
+                let holder_bound = holder.bind(py);
                 let list = PyList::empty(py);
                 for nid in ids {
                     list.append(DocHolderBase::proxy_for_id(holder_bound, nid.index())?)?;
@@ -2726,11 +2734,12 @@ impl ElementBase {
         if namespaces.is_none() {
             if let Some(fp) = parse_fast_element_path(path) {
                 let cell = slf.get();
-                let guard = cell.holder_ref().shared.read_gil(py);
+                let (holder, id) = cell.snapshot_holder_and_id(py);
+                let guard = holder.get().shared.read_gil(py)?;
                 let doc = guard.doc();
                 let mut out = Vec::with_capacity(1);
                 doc.find_elements_by_tag_and_attr(
-                    NodeId::new(cell.node_id.get()),
+                    id,
                     fp.descendants,
                     fp.tag_wildcard,
                     fp.tag_ns,
@@ -2951,13 +2960,13 @@ impl ElementBase {
 impl ElementBase {
     /// Clone this element's subtree into a standalone document:
     /// - O(1) Copy-on-Write (`Arc::clone(&guard.cell)`) when this element is
-    ///   the sole child of a compact `Document` with no `doctype`.
+    ///   the sole child of a compact `Document` with no `doctype`, preserving
+    ///   the source `mut_gen` so mutated clones do not expose stale source bytes.
     /// - Flat compact-to-compact subtree copy otherwise.
     fn clone_standalone(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let id = NodeId::new(self.node_id.get());
-        let h_ref = self.holder_ref();
-        let cow_cell: Option<Arc<DocCell>> = {
-            let guard = h_ref.shared.read_gil(py);
+        let (holder, id) = self.snapshot_holder_and_id(py);
+        let (owned, new_nid) = {
+            let guard = holder.get().shared.read_gil(py)?;
             let doc = guard.doc();
             if doc.is_compact()
                 && doc.doctype.is_none()
@@ -2965,26 +2974,22 @@ impl ElementBase {
                 && doc.first_child(doc.root()) == Some(id)
                 && doc.last_child(doc.root()) == Some(id)
             {
-                Some(Arc::clone(&guard.cell))
+                (
+                    OwnedDoc {
+                        cell: Arc::clone(&guard.cell),
+                        mut_gen: guard.mut_gen,
+                    },
+                    id.index(),
+                )
             } else {
-                None
-            }
-        };
-        let (owned, new_nid) = if let Some(cell) = cow_cell {
-            (OwnedDoc { cell, mut_gen: 0 }, id.index())
-        } else {
-            let (cloned_doc, new_id) = {
-                let guard = h_ref.shared.read_gil(py);
-                guard
-                    .doc()
-                    .clone_subtree_as_document(id, true)
-                    .ok_or_else(|| {
+                let (cloned_doc, new_id) =
+                    doc.clone_subtree_as_document(id, true).ok_or_else(|| {
                         PyValueError::new_err(
                             "cannot clone this node (document root or attribute node)",
                         )
-                    })?
-            };
-            (OwnedDoc::from_owned(cloned_doc), new_id.index())
+                    })?;
+                (OwnedDoc::from_owned(cloned_doc), new_id.index())
+            }
         };
         let shared = Arc::new(DocLock::new(owned));
         let doc_py = Py::new(
@@ -2993,8 +2998,8 @@ impl ElementBase {
                 inner: Arc::clone(&shared),
             },
         )?;
-        let holder = Bound::new(py, DocHolderBase::from_parts(py, doc_py, shared))?;
-        DocHolderBase::proxy_for_id(&holder, new_nid)
+        let new_holder = Bound::new(py, DocHolderBase::from_parts(py, doc_py, shared))?;
+        DocHolderBase::proxy_for_id(&new_holder, new_nid)
     }
 }
 
@@ -3290,7 +3295,7 @@ impl DocHolderBase {
             let dst_shared = Arc::clone(&dst_h.shared);
             let mut pairs = Vec::new();
             if Arc::ptr_eq(&src_shared, &dst_shared) {
-                let guard = src_shared.read_gil(py);
+                let guard = src_shared.read_gil(py)?;
                 let doc = guard.doc();
                 let mut stack = vec![(snode_id, dnode_id)];
                 while let Some((s, d)) = stack.pop() {
@@ -3304,7 +3309,7 @@ impl DocHolderBase {
                     }
                 }
             } else {
-                let (sg, dg) = lock_two_read_gil(py, &src_shared, &dst_shared);
+                let (sg, dg) = lock_two_read_gil(py, &src_shared, &dst_shared)?;
                 let sdoc = sg.doc();
                 let ddoc = dg.doc();
                 let mut stack = vec![(snode_id, dnode_id)];
@@ -3438,7 +3443,7 @@ impl DocHolderBase {
     fn new_prefix(&self, py: Python<'_>, node: PyRef<'_, Node>) -> PyResult<String> {
         let mut in_scope: Vec<String> = Vec::new();
         {
-            let guard = self.shared.read_gil(py);
+            let guard = self.shared.read_gil(py)?;
             let doc = guard.doc();
             let mut cur = Some(node.id);
             while let Some(id) = cur {
@@ -3671,12 +3676,14 @@ fn desc_filter_from_py_tag(tag: Option<&Bound<'_, PyAny>>) -> PyResult<DescFilte
 #[derive(Debug)]
 enum BulkScanError {
     Value(String),
+    Runtime(&'static str),
 }
 
 impl BulkScanError {
     fn into_pyerr(self) -> PyErr {
         match self {
             BulkScanError::Value(message) => PyValueError::new_err(message),
+            BulkScanError::Runtime(message) => PyRuntimeError::new_err(message),
         }
     }
 }
@@ -3988,7 +3995,7 @@ impl DescendantIterator {
     }
 
     fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Node>> {
-        let guard = self.doc.read_gil(py);
+        let guard = self.doc.read_gil(py)?;
         Ok(
             advance_desc_walk(guard.doc(), &mut self.stack, &self.filter).map(|id| Node {
                 doc: Arc::clone(&self.doc),
@@ -4141,14 +4148,28 @@ impl ProxyDescendantIterator {
     }
 
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let next_id = {
+        let buffered = {
             let st = unsafe { &mut *self.state.get() };
             if st.buffer_index < st.buffer.len() {
                 let id = st.buffer[st.buffer_index];
                 st.buffer_index += 1;
                 Some(id)
             } else {
-                let guard = self.holder.get().shared.read_gil(py);
+                None
+            }
+        };
+        let next_id = if buffered.is_some() {
+            buffered
+        } else {
+            // Acquire the read lock before borrowing `self.state` mutably so
+            // a GIL release while waiting cannot alias `&mut DescIterState`.
+            let guard = self.holder.get().shared.read_gil(py)?;
+            let st = unsafe { &mut *self.state.get() };
+            if st.buffer_index < st.buffer.len() {
+                let id = st.buffer[st.buffer_index];
+                st.buffer_index += 1;
+                Some(id)
+            } else {
                 let doc = guard.doc();
                 let (ns_slice, local_slice): (Option<&str>, &str) = match &self.tag_obj {
                     Some(obj) => {
@@ -4274,11 +4295,14 @@ impl ProxyChildIterator {
     }
 
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let Some(cid) = self.next.get() else {
+        if self.next.get().is_none() {
             return Ok(None);
-        };
+        }
         let found = {
-            let guard = self.holder.get().shared.read_gil(py);
+            let guard = self.holder.get().shared.read_gil(py)?;
+            let Some(cid) = self.next.get() else {
+                return Ok(None);
+            };
             let doc = guard.doc();
             let mut cur = cid;
             let mut result = None;
@@ -4995,7 +5019,7 @@ impl Document {
     /// The root node of the document (the Document node itself).
     #[getter]
     fn root(&self, py: Python<'_>) -> PyResult<Node> {
-        let guard = self.inner.read_gil(py);
+        let guard = self.inner.read_gil(py)?;
         Ok(Node {
             doc: Arc::clone(&self.inner),
             id: guard.doc().root(),
@@ -5005,7 +5029,7 @@ impl Document {
     /// The document element (the top-level element), or None.
     #[getter]
     fn document_element(&self, py: Python<'_>) -> PyResult<Option<Node>> {
-        let guard = self.inner.read_gil(py);
+        let guard = self.inner.read_gil(py)?;
         Ok(guard.doc().document_element().map(|id| Node {
             doc: Arc::clone(&self.inner),
             id,
@@ -5017,7 +5041,7 @@ impl Document {
     /// Returns an empty string for programmatically constructed documents.
     #[getter]
     fn input_text(&self, py: Python<'_>) -> PyResult<String> {
-        let guard = self.inner.read_gil(py);
+        let guard = self.inner.read_gil(py)?;
         Ok(guard.input().to_owned())
     }
 
@@ -5071,10 +5095,12 @@ impl Document {
     ) -> PyResult<Bound<'py, PyBytes>> {
         let opts = make_write_options(indent, expand_empty_elements, include_doctype);
         let detached = DocLock::enter_detached(&self.inner, py);
-        let xml = py.detach(move || {
-            let guard = detached.read();
-            guard.doc().to_xml_with_options(&opts)
-        });
+        let xml = py
+            .detach(move || {
+                let guard = detached.try_read()?;
+                Ok(guard.doc().to_xml_with_options(&opts))
+            })
+            .map_err(lock_err_to_pyerr)?;
         Ok(PyBytes::new(py, xml.as_bytes()))
     }
 
@@ -5083,7 +5109,7 @@ impl Document {
     ///
     /// Returns `None` for programmatically constructed or mutated documents.
     fn _raw_source_bytes(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let guard = self.inner.read_gil(py);
+        let guard = self.inner.read_gil(py)?;
         if guard.mut_gen != 0 {
             return Ok(None);
         }
@@ -5107,7 +5133,7 @@ impl Document {
     ) -> PyResult<Option<EnvelopedSigInfo>> {
         const DSIG_NS: &str = "http://www.w3.org/2000/09/xmldsig#";
         const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
-        let guard = self.inner.read_gil(py);
+        let guard = self.inner.read_gil(py)?;
         let doc = guard.doc();
         let Some(root) = doc.document_element() else {
             return Ok(None);
@@ -5203,7 +5229,9 @@ impl Document {
         let detached = DocLock::enter_detached(&self.inner, py);
         let result = py
             .detach(move || {
-                let guard = detached.read();
+                let guard = detached.try_read().map_err(|msg| {
+                    uppsala::C14nStreamError::Callback(PyRuntimeError::new_err(msg))
+                })?;
                 let incl_refs: Vec<&str> = incl_owned.iter().map(String::as_str).collect();
                 let id_refs: Vec<&str> = id_owned.iter().map(String::as_str).collect();
                 let initial_refs: Vec<&str> = initial_owned.iter().map(String::as_str).collect();
@@ -5279,7 +5307,7 @@ impl Document {
     /// ``to_xml_with_options(include_doctype=True)`` to serialize it back out.
     #[getter]
     fn doctype(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        let guard = self.inner.read_gil(py);
+        let guard = self.inner.read_gil(py)?;
         Ok(guard.doc().doctype.as_ref().map(|dt| dt.to_string()))
     }
 
@@ -5300,7 +5328,7 @@ impl Document {
             return Ok(());
         }
         {
-            let guard = self.inner.read_gil(py);
+            let guard = self.inner.read_gil(py)?;
             if !guard
                 .doc()
                 .has_any_misc_kind(remove_comments, remove_pis, strip_cdata)
@@ -5322,7 +5350,7 @@ impl Document {
 
     /// Find all elements with the given local tag name.
     fn get_elements_by_tag_name(&self, py: Python<'_>, name: &str) -> PyResult<Vec<Node>> {
-        let guard = self.inner.read_gil(py);
+        let guard = self.inner.read_gil(py)?;
         Ok(guard
             .doc()
             .get_elements_by_tag_name(name)
@@ -5341,7 +5369,7 @@ impl Document {
         namespace_uri: &str,
         name: &str,
     ) -> PyResult<Vec<Node>> {
-        let guard = self.inner.read_gil(py);
+        let guard = self.inner.read_gil(py)?;
         Ok(guard
             .doc()
             .get_elements_by_tag_name_ns(namespace_uri, name)
@@ -5579,10 +5607,11 @@ impl Document {
     /// Serialize the document to a compact XML string.
     fn to_xml(&self, py: Python<'_>) -> PyResult<String> {
         let detached = DocLock::enter_detached(&self.inner, py);
-        Ok(py.detach(move || {
-            let guard = detached.read();
-            guard.doc().to_xml()
-        }))
+        py.detach(move || {
+            let guard = detached.try_read()?;
+            Ok(guard.doc().to_xml())
+        })
+        .map_err(lock_err_to_pyerr)
     }
 
     /// Serialize the document to an XML string with formatting options.
@@ -5596,10 +5625,11 @@ impl Document {
     ) -> PyResult<String> {
         let opts = make_write_options(indent, expand_empty_elements, include_doctype);
         let detached = DocLock::enter_detached(&self.inner, py);
-        Ok(py.detach(move || {
-            let guard = detached.read();
-            guard.doc().to_xml_with_options(&opts)
-        }))
+        py.detach(move || {
+            let guard = detached.try_read()?;
+            Ok(guard.doc().to_xml_with_options(&opts))
+        })
+        .map_err(lock_err_to_pyerr)
     }
 
     /// Write the document to a file.
@@ -5607,7 +5637,7 @@ impl Document {
         let detached = DocLock::enter_detached(&self.inner, py);
         let path = path.to_string();
         py.detach(move || {
-            let guard = detached.read();
+            let guard = detached.try_read().map_err(str::to_owned)?;
             let mut file =
                 std::fs::File::create(&path).map_err(|e| format!("Cannot create file: {}", e))?;
             guard
@@ -5634,7 +5664,7 @@ impl Document {
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let guard = self.inner.read_gil(py);
+        let guard = self.inner.read_gil(py)?;
         let doc = guard.doc();
         match doc.document_element() {
             Some(id) => match doc.element_qname_parts(id) {
@@ -5719,7 +5749,7 @@ impl XPathEvaluator {
             }
             None => None,
         };
-        let inner_doc = doc.inner.read_gil(py);
+        let inner_doc = doc.inner.read_gil(py)?;
         let ctx_id = context_id.unwrap_or_else(|| inner_doc.doc().root());
         let result = self
             .inner
@@ -5825,7 +5855,7 @@ impl XPathEvaluator {
             }
             None => None,
         };
-        let inner_doc = doc.inner.read_gil(py);
+        let inner_doc = doc.inner.read_gil(py)?;
         let ctx_id = context_id.unwrap_or_else(|| inner_doc.doc().root());
         let nodes = self
             .inner
@@ -5967,10 +5997,12 @@ impl XsdValidator {
     fn validate(&self, py: Python<'_>, doc: &Document) -> PyResult<Vec<ValidationErrorPy>> {
         let detached = DocLock::enter_detached(&doc.inner, py);
         let validator = &self.inner;
-        let errors = py.detach(move || {
-            let inner_doc = detached.read();
-            validator.validate(inner_doc.doc())
-        });
+        let errors = py
+            .detach(move || {
+                let inner_doc = detached.try_read()?;
+                Ok(validator.validate(inner_doc.doc()))
+            })
+            .map_err(lock_err_to_pyerr)?;
         Ok(errors
             .into_iter()
             .map(|e| ValidationErrorPy {
@@ -5988,7 +6020,7 @@ impl XsdValidator {
         let validator = &self.inner;
         let errors = py
             .detach(move || {
-                let guard = detached.read();
+                let guard = detached.try_read().map_err(str::to_owned)?;
                 let source = guard.doc();
                 if source.node_kind_tag_of(id) != Some(NodeKindTag::Element) {
                     return Err("validate_node requires an element node".to_string());
@@ -6077,10 +6109,11 @@ impl XsdValidator {
     fn is_valid(&self, py: Python<'_>, doc: &Document) -> PyResult<bool> {
         let detached = DocLock::enter_detached(&doc.inner, py);
         let validator = &self.inner;
-        Ok(py.detach(move || {
-            let inner_doc = detached.read();
-            validator.validate(inner_doc.doc()).is_empty()
-        }))
+        py.detach(move || {
+            let inner_doc = detached.try_read()?;
+            Ok(validator.validate(inner_doc.doc()).is_empty())
+        })
+        .map_err(lock_err_to_pyerr)
     }
 
     /// Check if an XML string is valid. Returns True/False.
@@ -7050,28 +7083,34 @@ fn etree_tostring(
     let id = NodeId::new(el.node_id.get());
     let opts = make_write_options(if pretty_print { Some("  ") } else { None }, false, false);
     let detached = DocLock::enter_detached(&shared, py);
-    let needs_qualify = py.detach(move || {
-        let guard = detached.read();
-        let doc = guard.doc();
-        let has_empty_xmlns = SERIALIZE_SCRATCH_BYTES.with(|cell| {
-            let mut buf = cell.borrow_mut();
-            buf.clear();
-            doc.write_node_standalone_bytes(id, &opts, ascii && as_bytes, &mut buf);
-            if pretty_print && !buf.ends_with(b"\n") {
-                buf.push(b'\n');
+    let needs_qualify = py
+        .detach(move || {
+            let guard = detached.try_read()?;
+            let doc = guard.doc();
+            let has_empty_xmlns = SERIALIZE_SCRATCH_BYTES.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                buf.clear();
+                doc.write_node_standalone_bytes(id, &opts, ascii && as_bytes, &mut buf);
+                if pretty_print && !buf.ends_with(b"\n") {
+                    buf.push(b'\n');
+                }
+                if !doc.can_have_bare_name_under_default_ns() {
+                    false
+                } else {
+                    buf.windows(8).any(|w| w == b"xmlns=\"\"")
+                }
+            });
+            if !has_empty_xmlns {
+                return Ok(false);
             }
-            if !doc.can_have_bare_name_under_default_ns() {
-                false
-            } else {
-                buf.windows(8).any(|w| w == b"xmlns=\"\"")
-            }
-        });
-        if !has_empty_xmlns {
-            return false;
-        }
-        let inherited_default = inherited_default_ns_of(doc, id);
-        has_bare_name_under_default_ns_doc(doc, id, inherited_default)
-    });
+            let inherited_default = inherited_default_ns_of(doc, id);
+            Ok(has_bare_name_under_default_ns_doc(
+                doc,
+                id,
+                inherited_default,
+            ))
+        })
+        .map_err(lock_err_to_pyerr)?;
     if needs_qualify {
         SERIALIZE_SCRATCH_BYTES.with(|cell| {
             release_scratch_bytes(&mut cell.borrow_mut());
@@ -7646,11 +7685,11 @@ impl Node {
         py: Python<'_>,
         opts: &XmlWriteOptions,
         ascii: bool,
-    ) {
+    ) -> PyResult<()> {
         let detached = DocLock::enter_detached(&self.doc, py);
         let id = self.id;
         py.detach(move || {
-            let guard = detached.read();
+            let guard = detached.try_read()?;
             SERIALIZE_SCRATCH_BYTES.with(|cell| {
                 let mut buf = cell.borrow_mut();
                 buf.clear();
@@ -7658,7 +7697,9 @@ impl Node {
                     .doc()
                     .write_node_standalone_bytes(id, opts, ascii, &mut buf);
             });
-        });
+            Ok(())
+        })
+        .map_err(lock_err_to_pyerr)
     }
 }
 
