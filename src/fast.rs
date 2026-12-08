@@ -242,13 +242,20 @@ pub(crate) fn decode_utf16_raw(bytes: &[u8], big_endian: bool) -> Result<String,
 
 /// Validate that `bytes` is well-formed UTF-8, using a runtime-dispatched
 /// AVX2 ASCII-fast loop on x86_64 and falling back to `std::str::from_utf8`.
+///
+/// On failure, revalidates the full slice with `std::str::from_utf8` so the
+/// returned `Utf8Error::valid_up_to()` offset is always relative to the start
+/// of `bytes` regardless of CPU features.
 #[inline]
 pub(crate) fn validate_utf8_fast(bytes: &[u8]) -> Result<(), std::str::Utf8Error> {
     #[cfg(target_arch = "x86_64")]
     {
         if bytes.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 availability verified above.
-            return unsafe { validate_utf8_avx2(bytes) };
+            if unsafe { validate_utf8_avx2(bytes) }.is_ok() {
+                return Ok(());
+            }
+            return std::str::from_utf8(bytes).map(|_| ());
         }
     }
     std::str::from_utf8(bytes).map(|_| ())
@@ -376,19 +383,32 @@ pub(crate) struct DocLock<T> {
 unsafe impl<T: Send> Send for DocLock<T> {}
 unsafe impl<T: Send + Sync> Sync for DocLock<T> {}
 
-/// Shared read guard returned by [`DocLock::read_gil`] or [`DetachedDoc::read`].
+/// Shared read guard returned by [`DocLock::read_gil`], [`DocLock::lock_read_write_gil`],
+/// [`DocLock::lock_two_read_gil`], or [`DetachedDoc::read`].
 pub(crate) struct DocReadGuard<'a, T> {
     lock: *const DocLock<T>,
-    _keep_alive: Option<Arc<DocLock<T>>>,
+    /// Keeps `detached_active > 0` and the `Arc` alive until after `Drop::drop`
+    /// releases the atomic lock state (set on all GIL-side atomic guards).
+    _detached: Option<DetachedDoc<T>>,
     atomic: bool,
     _marker: PhantomData<&'a DocLock<T>>,
 }
 
-impl<T> DocReadGuard<'_, T> {
+impl<'a, T> DocReadGuard<'a, T> {
+    #[inline(always)]
+    fn fast(lock: &'a DocLock<T>) -> Self {
+        DocReadGuard {
+            lock,
+            _detached: None,
+            atomic: false,
+            _marker: PhantomData,
+        }
+    }
+
     #[inline(always)]
     fn lock_ref(&self) -> &DocLock<T> {
-        // SAFETY: `lock` is valid for `'a` when `_keep_alive` is `None`, or
-        // kept alive by `_keep_alive` until after `Drop::drop` finishes.
+        // SAFETY: `lock` is valid for `'a` when `_detached` is `None`, or kept
+        // alive by `_detached` until after `Drop::drop` finishes.
         unsafe { &*self.lock }
     }
 }
@@ -414,19 +434,32 @@ impl<T> Drop for DocReadGuard<'_, T> {
     }
 }
 
-/// Exclusive write guard returned by [`DocLock::write_gil`] or [`DetachedDoc::try_write`].
+/// Exclusive write guard returned by [`DocLock::write_gil`], [`DocLock::lock_read_write_gil`],
+/// or [`DetachedDoc::try_write`].
 pub(crate) struct DocWriteGuard<'a, T> {
     lock: *const DocLock<T>,
-    _keep_alive: Option<Arc<DocLock<T>>>,
+    /// Keeps `detached_active > 0` and the `Arc` alive until after `Drop::drop`
+    /// releases the atomic lock state (set on all GIL-side atomic guards).
+    _detached: Option<DetachedDoc<T>>,
     atomic: bool,
     _marker: PhantomData<&'a DocLock<T>>,
 }
 
-impl<T> DocWriteGuard<'_, T> {
+impl<'a, T> DocWriteGuard<'a, T> {
+    #[inline(always)]
+    fn fast(lock: &'a DocLock<T>) -> Self {
+        DocWriteGuard {
+            lock,
+            _detached: None,
+            atomic: false,
+            _marker: PhantomData,
+        }
+    }
+
     #[inline(always)]
     fn lock_ref(&self) -> &DocLock<T> {
-        // SAFETY: `lock` is valid for `'a` when `_keep_alive` is `None`, or
-        // kept alive by `_keep_alive` until after `Drop::drop` finishes.
+        // SAFETY: `lock` is valid for `'a` when `_detached` is `None`, or kept
+        // alive by `_detached` until after `Drop::drop` finishes.
         unsafe { &*self.lock }
     }
 }
@@ -516,36 +549,19 @@ impl<T> DocLock<T> {
     ///
     /// Releases the GIL if contended with an active detached operation so
     /// callbacks that re-acquire the GIL cannot deadlock. Re-entrant reads on
-    /// the same thread bypass `WRITER_WAITING`.
+    /// the same thread bypass `WRITER_WAITING`. Keeps `detached_active > 0`
+    /// until the atomic guard drops so no concurrent GIL thread can take the
+    /// untracked fast path while this guard is held.
     #[inline(always)]
     pub(crate) fn read_gil<'a>(self: &'a Arc<Self>, py: Python<'a>) -> DocReadGuard<'a, T>
     where
         T: Send + Sync,
     {
         if self.detached_active.load(Ordering::Acquire) == 0 {
-            return DocReadGuard {
-                lock: &**self,
-                _keep_alive: None,
-                atomic: false,
-                _marker: PhantomData,
-            };
+            return DocReadGuard::fast(self);
         }
-        if let Some(guard) = self.try_lock_read_atomic() {
-            return guard;
-        }
-        let keep = Arc::clone(self);
-        let keep = py.detach(move || {
-            keep.lock_read_slow_raw();
-            keep
-        });
-        let ptr = Arc::as_ptr(&keep);
-        record_lock_held(ptr as usize, false);
-        DocReadGuard {
-            lock: ptr,
-            _keep_alive: Some(keep),
-            atomic: true,
-            _marker: PhantomData,
-        }
+        let detached = DocLock::enter_detached(self, py);
+        DocLock::read_gil_with_detached(detached, py)
     }
 
     /// Acquire a write guard while holding the Python GIL.
@@ -554,7 +570,8 @@ impl<T> DocLock<T> {
     /// this document (for example, a mutation attempted from inside a
     /// `Document._stream_c14n` callback). When another thread holds the lock,
     /// releases the GIL while waiting so detached threads needing the GIL can
-    /// finish without deadlocking.
+    /// finish without deadlocking. Keeps `detached_active > 0` until the atomic
+    /// guard drops so no concurrent GIL thread can take the untracked fast path.
     #[inline(always)]
     pub(crate) fn write_gil<'a>(
         self: &'a Arc<Self>,
@@ -564,29 +581,125 @@ impl<T> DocLock<T> {
         T: Send + Sync,
     {
         if self.detached_active.load(Ordering::Acquire) == 0 {
-            return Ok(DocWriteGuard {
-                lock: &**self,
-                _keep_alive: None,
-                atomic: false,
-                _marker: PhantomData,
-            });
+            return Ok(DocWriteGuard::fast(self));
         }
-        if current_thread_holds_lock(self.addr()).is_some() {
+        let detached = DocLock::enter_detached(self, py);
+        DocLock::write_gil_with_detached(detached, py)
+    }
+
+    /// Lock two distinct documents (`src` for reading, `dst` for writing) in
+    /// canonical `Arc` address order while holding the GIL.
+    ///
+    /// Takes the zero-atomic fast path only when *both* documents have
+    /// `detached_active == 0` (neither can release the GIL). Otherwise marks
+    /// both documents detached up front and acquires tracked atomic guards so
+    /// an earlier guard is never left untracked if the second lock releases the
+    /// GIL while waiting.
+    #[inline]
+    pub(crate) fn lock_read_write_gil<'a>(
+        py: Python<'a>,
+        src: &'a Arc<Self>,
+        dst: &'a Arc<Self>,
+    ) -> PyResult<(DocReadGuard<'a, T>, DocWriteGuard<'a, T>)>
+    where
+        T: Send + Sync,
+    {
+        if src.detached_active.load(Ordering::Acquire) == 0
+            && dst.detached_active.load(Ordering::Acquire) == 0
+        {
+            return Ok((DocReadGuard::fast(src), DocWriteGuard::fast(dst)));
+        }
+        if current_thread_holds_lock(dst.addr()).is_some() {
             return Err(PyRuntimeError::new_err(REENTRANT_WRITE_ERR));
         }
-        if let Some(guard) = self.try_lock_write_atomic() {
-            return Ok(guard);
+        let d_src = DocLock::enter_detached(src, py);
+        let d_dst = DocLock::enter_detached(dst, py);
+        if Arc::as_ptr(dst) < Arc::as_ptr(src) {
+            let d = DocLock::write_gil_with_detached(d_dst, py)?;
+            let s = DocLock::read_gil_with_detached(d_src, py);
+            Ok((s, d))
+        } else {
+            let s = DocLock::read_gil_with_detached(d_src, py);
+            let d = DocLock::write_gil_with_detached(d_dst, py)?;
+            Ok((s, d))
         }
-        let keep = Arc::clone(self);
-        let keep = py.detach(move || {
-            keep.lock_write_slow_raw();
-            keep
-        });
-        let ptr = Arc::as_ptr(&keep);
+    }
+
+    /// Lock two distinct documents for reading in canonical `Arc` address order
+    /// while holding the GIL, using tracked atomic guards whenever either
+    /// document has `detached_active > 0`.
+    #[inline]
+    pub(crate) fn lock_two_read_gil<'a>(
+        py: Python<'a>,
+        a: &'a Arc<Self>,
+        b: &'a Arc<Self>,
+    ) -> (DocReadGuard<'a, T>, DocReadGuard<'a, T>)
+    where
+        T: Send + Sync,
+    {
+        if a.detached_active.load(Ordering::Acquire) == 0
+            && b.detached_active.load(Ordering::Acquire) == 0
+        {
+            return (DocReadGuard::fast(a), DocReadGuard::fast(b));
+        }
+        let d_a = DocLock::enter_detached(a, py);
+        let d_b = DocLock::enter_detached(b, py);
+        if Arc::as_ptr(b) < Arc::as_ptr(a) {
+            let gb = DocLock::read_gil_with_detached(d_b, py);
+            let ga = DocLock::read_gil_with_detached(d_a, py);
+            (ga, gb)
+        } else {
+            let ga = DocLock::read_gil_with_detached(d_a, py);
+            let gb = DocLock::read_gil_with_detached(d_b, py);
+            (ga, gb)
+        }
+    }
+
+    fn read_gil_with_detached<'a>(detached: DetachedDoc<T>, py: Python<'a>) -> DocReadGuard<'a, T>
+    where
+        T: Send + Sync,
+    {
+        let detached = if detached.arc.try_lock_read_atomic_raw() {
+            detached
+        } else {
+            py.detach(move || {
+                detached.arc.lock_read_slow_raw();
+                detached
+            })
+        };
+        let ptr = Arc::as_ptr(&detached.arc);
+        record_lock_held(ptr as usize, false);
+        DocReadGuard {
+            lock: ptr,
+            _detached: Some(detached),
+            atomic: true,
+            _marker: PhantomData,
+        }
+    }
+
+    fn write_gil_with_detached<'a>(
+        detached: DetachedDoc<T>,
+        py: Python<'a>,
+    ) -> PyResult<DocWriteGuard<'a, T>>
+    where
+        T: Send + Sync,
+    {
+        if current_thread_holds_lock(detached.arc.addr()).is_some() {
+            return Err(PyRuntimeError::new_err(REENTRANT_WRITE_ERR));
+        }
+        let detached = if detached.arc.try_lock_write_atomic_raw() {
+            detached
+        } else {
+            py.detach(move || {
+                detached.arc.lock_write_slow_raw();
+                detached
+            })
+        };
+        let ptr = Arc::as_ptr(&detached.arc);
         record_lock_held(ptr as usize, true);
         Ok(DocWriteGuard {
             lock: ptr,
-            _keep_alive: Some(keep),
+            _detached: Some(detached),
             atomic: true,
             _marker: PhantomData,
         })
@@ -603,7 +716,7 @@ impl<T> DocLock<T> {
 
     /// Non-blocking atomic read attempt (also handles same-thread re-entrant reads).
     #[inline]
-    fn try_lock_read_atomic(&self) -> Option<DocReadGuard<'_, T>> {
+    fn try_lock_read_atomic_raw(&self) -> bool {
         // Re-entrant read on a thread already holding a read guard on this
         // lock (e.g. a `_stream_c14n` callback reading the document): bypass
         // `WRITER_WAITING` so a waiting writer on another thread cannot
@@ -617,51 +730,34 @@ impl<T> DocLock<T> {
                         .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
                         .is_ok()
                     {
-                        record_lock_held(self.addr(), false);
-                        return Some(DocReadGuard {
-                            lock: self,
-                            _keep_alive: None,
-                            atomic: true,
-                            _marker: PhantomData,
-                        });
+                        return true;
                     }
                     continue;
                 }
-                return None;
+                return false;
             }
         }
         let s = self.state.load(Ordering::Relaxed);
-        if s >= 0
+        s >= 0
             && (s & WRITER_WAITING) == 0
             && (s & READER_MASK) < READER_MASK
             && self
                 .state
                 .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
-        {
-            record_lock_held(self.addr(), false);
-            return Some(DocReadGuard {
-                lock: self,
-                _keep_alive: None,
-                atomic: true,
-                _marker: PhantomData,
-            });
-        }
-        None
     }
 
     /// Acquire a read guard using the atomic lock (internal; callers use
     /// `read_gil` or `DetachedDoc::read`).
     #[inline]
     fn lock_read_atomic(&self) -> DocReadGuard<'_, T> {
-        if let Some(guard) = self.try_lock_read_atomic() {
-            return guard;
+        if !self.try_lock_read_atomic_raw() {
+            self.lock_read_slow_raw();
         }
-        self.lock_read_slow_raw();
         record_lock_held(self.addr(), false);
         DocReadGuard {
             lock: self,
-            _keep_alive: None,
+            _detached: None,
             atomic: true,
             _marker: PhantomData,
         }
@@ -699,35 +795,23 @@ impl<T> DocLock<T> {
     }
 
     #[inline]
-    fn try_lock_write_atomic(&self) -> Option<DocWriteGuard<'_, T>> {
-        if self
-            .state
+    fn try_lock_write_atomic_raw(&self) -> bool {
+        self.state
             .compare_exchange(0, WRITE_LOCKED, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
-        {
-            record_lock_held(self.addr(), true);
-            return Some(DocWriteGuard {
-                lock: self,
-                _keep_alive: None,
-                atomic: true,
-                _marker: PhantomData,
-            });
-        }
-        None
     }
 
     /// Acquire a write guard using the atomic lock (internal; callers use
     /// `write_gil` or `DetachedDoc::try_write`).
     #[inline]
     fn lock_write_atomic(&self) -> DocWriteGuard<'_, T> {
-        if let Some(guard) = self.try_lock_write_atomic() {
-            return guard;
+        if !self.try_lock_write_atomic_raw() {
+            self.lock_write_slow_raw();
         }
-        self.lock_write_slow_raw();
         record_lock_held(self.addr(), true);
         DocWriteGuard {
             lock: self,
-            _keep_alive: None,
+            _detached: None,
             atomic: true,
             _marker: PhantomData,
         }
@@ -767,7 +851,11 @@ impl<T> DocLock<T> {
             }
             let guard = self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
             let s = self.state.load(Ordering::Acquire);
-            if s == WRITE_LOCKED || (s > 0 && (s & WRITER_WAITING) != 0) {
+            // Only sleep when an active writer holds the lock or at least one
+            // actual reader remains with `WRITER_WAITING` set. When `s == WRITER_WAITING`
+            // (reader count == 0), the last reader already exited and notified,
+            // so we must retry the acquisition CAS rather than sleeping forever.
+            if s == WRITE_LOCKED || (s > 0 && (s & READER_MASK) > 0 && (s & WRITER_WAITING) != 0) {
                 let _guard = self.wait_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
         }
@@ -1128,5 +1216,52 @@ mod tests {
             h.join().expect("thread finished without deadlock");
         }
         assert_eq!(*lock.lock_read_atomic(), 1_000);
+    }
+
+    /// Regression test: if the last reader exits after `WRITER_WAITING` is
+    /// installed (leaving `state == WRITER_WAITING` with zero readers and no
+    /// remaining notifier), `lock_write_slow_raw` must immediately acquire the
+    /// write lock instead of sleeping forever.
+    #[test]
+    fn doc_lock_writer_does_not_sleep_when_state_is_writer_waiting() {
+        let lock = Arc::new(DocLock::new(42usize));
+        lock.state.store(WRITER_WAITING, Ordering::Release);
+        let l = Arc::clone(&lock);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut g = l.lock_write_atomic();
+            *g = 99;
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("writer must not sleep forever when state == WRITER_WAITING");
+        handle.join().unwrap();
+        assert_eq!(*lock.lock_read_atomic(), 99);
+    }
+
+    /// Regression test: `validate_utf8_fast` must report the exact full-buffer
+    /// `valid_up_to()` byte offset on invalid UTF-8, matching `std::str::from_utf8`
+    /// even when the invalid byte occurs after >=64 ASCII bytes (AVX2 path).
+    #[test]
+    fn validate_utf8_fast_preserves_full_buffer_error_offset() {
+        for prefix_len in [0usize, 1, 31, 32, 63, 64, 65, 100] {
+            let mut buf = vec![b'a'; prefix_len];
+            buf.push(0xFF);
+            buf.extend_from_slice(b"tail");
+            let expected = std::str::from_utf8(&buf).unwrap_err().valid_up_to();
+            let actual = validate_utf8_fast(&buf).unwrap_err().valid_up_to();
+            assert_eq!(
+                actual, expected,
+                "offset mismatch for prefix_len={prefix_len}"
+            );
+        }
+
+        // Valid multi-byte UTF-8 followed by >64 ASCII bytes and an invalid byte.
+        let mut mixed = b"<r>\xc3\xa9".to_vec();
+        mixed.extend(std::iter::repeat_n(b'x', 70));
+        mixed.push(0xFF);
+        let expected = std::str::from_utf8(&mixed).unwrap_err().valid_up_to();
+        let actual = validate_utf8_fast(&mixed).unwrap_err().valid_up_to();
+        assert_eq!(actual, expected);
     }
 }

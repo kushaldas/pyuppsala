@@ -117,21 +117,14 @@ impl OwnedDoc {
 type SharedDoc = Arc<DocLock<OwnedDoc>>;
 
 /// Lock two distinct documents in global `Arc` address order (read + write) under GIL.
+/// Lock two distinct documents in global `Arc` address order (`src` read + `dst` write) under GIL.
 #[inline]
 fn lock_src_read_dst_write_gil<'a>(
     py: Python<'a>,
     src: &'a SharedDoc,
     dst: &'a SharedDoc,
 ) -> PyResult<(DocReadGuard<'a, OwnedDoc>, DocWriteGuard<'a, OwnedDoc>)> {
-    if Arc::as_ptr(dst) < Arc::as_ptr(src) {
-        let d = dst.write_gil(py)?;
-        let s = src.read_gil(py);
-        Ok((s, d))
-    } else {
-        let s = src.read_gil(py);
-        let d = dst.write_gil(py)?;
-        Ok((s, d))
-    }
+    DocLock::lock_read_write_gil(py, src, dst)
 }
 
 /// Lock two distinct documents in global `Arc` address order (read + read) under GIL.
@@ -141,15 +134,7 @@ fn lock_two_read_gil<'a>(
     a: &'a SharedDoc,
     b: &'a SharedDoc,
 ) -> (DocReadGuard<'a, OwnedDoc>, DocReadGuard<'a, OwnedDoc>) {
-    if Arc::as_ptr(b) < Arc::as_ptr(a) {
-        let gb = b.read_gil(py);
-        let ga = a.read_gil(py);
-        (ga, gb)
-    } else {
-        let ga = a.read_gil(py);
-        let gb = b.read_gil(py);
-        (ga, gb)
-    }
+    DocLock::lock_two_read_gil(py, a, b)
 }
 
 // ---------------------------------------------------------------------------

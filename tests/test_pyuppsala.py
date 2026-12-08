@@ -2613,3 +2613,84 @@ class TestStreamC14nLockingAndErrors:
         dtd_doc = pyuppsala.parse("<!DOCTYPE root><root/>")
         with pytest.raises(ValueError, match="DOCTYPE"):
             dtd_doc._stream_c14n(lambda _c: None)
+
+    def test_cross_document_import_while_streaming_and_mutating(self):
+        """Multi-document lock acquisition (`import_subtree`) must keep both
+        documents atomically tracked when either has an active detached operation,
+        preventing concurrent untracked access or deadlocks."""
+        import threading
+
+        xml = "<root>" + "".join(f"<n id='x{i}'>v{i}</n>" for i in range(150)) + "</root>"
+        doc_a = pyuppsala.parse(xml)
+        doc_b = pyuppsala.parse(xml)
+        node_a = doc_a.document_element.first_child
+        node_b = doc_b.document_element.first_child
+        errors = []
+
+        def streamer(doc):
+            try:
+                for _ in range(12):
+                    total = 0
+
+                    def sink(chunk):
+                        nonlocal total
+                        total += len(chunk)
+
+                    doc._stream_c14n(sink)
+                    assert total > 0
+            except BaseException as exc:
+                errors.append(exc)
+
+        def importer(src_node, dst_doc):
+            try:
+                for _ in range(20):
+                    cloned = dst_doc.import_subtree(src_node, inherit_ns=True)
+                    dst_doc.append_child(dst_doc.document_element, cloned)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def mutator(doc):
+            try:
+                for _ in range(30):
+                    el = doc.create_element("extra")
+                    doc.append_child(doc.document_element, el)
+            except BaseException as exc:
+                errors.append(exc)
+
+        # Exercise both `(doc_a -> doc_b)` and `(doc_b -> doc_a)` directions so
+        # both `Arc` address orderings in `lock_read_write_gil` are covered.
+        threads = [
+            threading.Thread(target=streamer, args=(doc_a,)),
+            threading.Thread(target=streamer, args=(doc_b,)),
+            threading.Thread(target=importer, args=(node_a, doc_b)),
+            threading.Thread(target=importer, args=(node_b, doc_a)),
+            threading.Thread(target=mutator, args=(doc_a,)),
+            threading.Thread(target=mutator, args=(doc_b,)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+            assert not t.is_alive(), "thread deadlocked during concurrent multi-doc import"
+        assert not errors, f"unexpected multi-doc errors: {errors!r}"
+
+    def test_parse_bytes_invalid_utf8_reports_full_buffer_offset(self):
+        """AVX2 UTF-8 validation must report byte offsets relative to the full
+        input rather than the failing non-ASCII subslice."""
+        # 3 bytes ("<r>") + 64 ASCII bytes -> invalid 0xFF at byte index 67.
+        payload = b"<r>" + b"a" * 64 + b"\xff</r>"
+        with pytest.raises(pyuppsala.XmlWellFormednessError) as exc_info:
+            pyuppsala.parse_bytes(payload)
+        assert "index 67" in str(exc_info.value), str(exc_info.value)
+
+        # Valid 2-byte UTF-8 followed by 64 ASCII bytes -> invalid 0xFF at index 69.
+        mixed = b"<r>\xc3\xa9" + b"a" * 64 + b"\xff</r>"
+        with pytest.raises(pyuppsala.XmlWellFormednessError) as exc_info2:
+            pyuppsala.parse_bytes(mixed)
+        assert "index 69" in str(exc_info2.value), str(exc_info2.value)
+
+        # UTF-8 BOM stripped + 64 ASCII bytes -> invalid 0xFF at index 64.
+        bom_payload = b"\xef\xbb\xbf" + b"a" * 64 + b"\xff"
+        with pytest.raises(pyuppsala.XmlWellFormednessError) as exc_info3:
+            pyuppsala.parse_bytes(bom_payload)
+        assert "index 64" in str(exc_info3.value), str(exc_info3.value)
