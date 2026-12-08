@@ -479,6 +479,7 @@ class Document:
         """Serialize like ``to_xml_with_options`` but return UTF-8 ``bytes``
         (one copy out of the native buffer; used by sibling extensions)."""
         ...
+    def _lock_contention_state(self) -> tuple[bool, int]: ...
     def _raw_source_bytes(self) -> Optional[Union[bytes, str]]:
         """Return the original retained UTF-8 ``bytes`` or ``str`` backing this
         document without serializing when unmutated, or ``None`` otherwise.

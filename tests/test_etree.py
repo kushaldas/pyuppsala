@@ -2342,13 +2342,14 @@ def test_elementpath_inequality_predicates_fallback():
 def test_iter_mid_iteration_compact_mutation():
     """Mutating a CompactTree document mid-iteration inside `Element.iter()`
     must rebuild the DFS stack and still visit all remaining elements."""
-    root = P.fromstring("<root><a>1</a><b>2</b><c>3</c></root>")
+    tags = [f"child{i}" for i in range(24)]
+    root = P.fromstring("<root>" + "".join(f"<{tag}>x</{tag}>" for tag in tags) + "</root>")
     visited = []
     for el in root.iter():
         visited.append(el.tag)
-        if el.tag == "a":
+        if el.tag == tags[0]:
             el.text = None
-    assert visited == ["root", "a", "b", "c"]
+    assert visited == ["root", *tags]
 
 
 def test_deepcopy_mutated_compact_doc_preserves_mut_gen():
@@ -2381,7 +2382,7 @@ def test_deepcopy_mutated_compact_doc_preserves_mut_gen():
     assert P.tostring(root) == b"<r><x/></r>"
 
 
-def test_element_read_across_contended_gil_release_keeps_holder_alive():
+def test_element_read_across_contended_gil_release_keeps_holder_alive(wait_for_contention):
     """Releasing the GIL while waiting on a contended `DocLock` must keep an
     owned `DocHolderBase` reference and matching `node_id` pinned so replacing
     `el._holder` from another thread cannot free the holder out from under an
@@ -2389,7 +2390,6 @@ def test_element_read_across_contended_gil_release_keeps_holder_alive():
     import copy
     import gc
     import threading
-    import time
     import weakref
 
     operations = [
@@ -2425,8 +2425,6 @@ def test_element_read_across_contended_gil_release_keeps_holder_alive():
         in_stream = threading.Event()
         holder_swapped = threading.Event()
         holder_alive_while_waiting = []
-        writer_started = threading.Event()
-        reader_started = threading.Event()
         reader_result = []
         errors = []
 
@@ -2441,9 +2439,7 @@ def test_element_read_across_contended_gil_release_keeps_holder_alive():
                 in_stream.set()
                 # Wait until the writer installs WRITER_WAITING and the reader
                 # blocks inside read_gil (releasing the GIL).
-                writer_started.wait(timeout=5.0)
-                reader_started.wait(timeout=5.0)
-                time.sleep(0.02)
+                wait_for_contention(doc, 3)
                 # Replace el's holder & id while reader is waiting in read_gil.
                 el._holder = other._holder
                 el._id = other._id
@@ -2460,17 +2456,15 @@ def test_element_read_across_contended_gil_release_keeps_holder_alive():
 
         def writer():
             try:
-                in_stream.wait(timeout=5.0)
-                writer_started.set()
+                assert in_stream.wait(timeout=5.0)
                 doc.create_element("contend")
             except BaseException as exc:
                 errors.append((name, "writer", exc))
 
         def reader():
             try:
-                writer_started.wait(timeout=5.0)
-                time.sleep(0.005)
-                reader_started.set()
+                assert in_stream.wait(timeout=5.0)
+                wait_for_contention(doc, 2)
                 reader_result.append(op(el))
             except BaseException as exc:
                 errors.append((name, "reader", exc))

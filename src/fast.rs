@@ -602,6 +602,13 @@ impl<T> Drop for DetachedDoc<T> {
 }
 
 impl<T> DocLock<T> {
+    /// Observe contention without acquiring the document lock.
+    pub(crate) fn contention_state(&self) -> (bool, u32) {
+        let state = self.state.load(Ordering::Acquire);
+        let writer_waiting = state >= 0 && state & WRITER_WAITING != 0;
+        (writer_waiting, self.detached_active.load(Ordering::Acquire))
+    }
+
     /// Wrap `val` in an unlocked `DocLock`.
     #[inline]
     pub(crate) fn new(val: T) -> Self {
@@ -1482,7 +1489,7 @@ mod tests {
     #[test]
     fn doc_lock_nested_out_of_order_contended_fails_fast() {
         let a = Arc::new(DocLock::new(1usize));
-        let b = Arc::new(DocLock::new(2usize));
+        let b = Arc::new(DocLock::new(1usize));
         let (low, high) = if Arc::as_ptr(&a) < Arc::as_ptr(&b) {
             (a, b)
         } else {

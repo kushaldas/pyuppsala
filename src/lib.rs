@@ -4941,6 +4941,11 @@ type C14nStreamSummary = (Vec<(String, String)>, bool, bool, Option<String>);
 
 #[pymethods]
 impl Document {
+    /// Writer-waiting flag and detached token count for concurrency tests.
+    fn _lock_contention_state(&self) -> (bool, u32) {
+        self.inner.contention_state()
+    }
+
     /// Parse an XML string into a Document.
     ///
     /// Optional keyword arguments override uppsala's safe defaults:

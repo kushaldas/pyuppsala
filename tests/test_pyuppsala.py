@@ -2804,13 +2804,12 @@ class TestStreamC14nLockingAndErrors:
         for label, (kind, detail) in outcomes.items():
             assert kind in ("ok", "runtime_error"), f"{label} failed unexpectedly: {detail}"
 
-    def test_concurrent_streaming_callbacks_lock_two_read_never_deadlock(self):
+    def test_concurrent_streaming_callbacks_lock_two_read_never_deadlock(self, wait_for_contention):
         """Opposite `_stream_c14n` callbacks calling `repoint_subtree` (which
         uses `lock_two_read_gil`) while writers install `WRITER_WAITING` on
         both documents must reject the out-of-order nested read instead of
         deadlocking."""
         import threading
-        import time
         from pyuppsala import etree as ET
 
         xml = "<root><a><b/></a></root>"
@@ -2827,7 +2826,7 @@ class TestStreamC14nLockingAndErrors:
         holder_a = root_a._holder
         holder_b = root_b._holder
 
-        in_stream_barrier = threading.Barrier(2)
+        in_stream_barrier = threading.Barrier(3)
         writers_ready = threading.Event()
         outcomes = {}
         writer_errors = []
@@ -2841,7 +2840,7 @@ class TestStreamC14nLockingAndErrors:
                     return
                 called = True
                 in_stream_barrier.wait(timeout=5.0)
-                writers_ready.wait(timeout=5.0)
+                assert writers_ready.wait(timeout=10.0)
                 src_h.repoint_subtree(dst_h, s_node, d_node)
 
             try:
@@ -2868,13 +2867,16 @@ class TestStreamC14nLockingAndErrors:
         t2.start()
 
         # Start writers on both docs once both streams are active, then let callbacks proceed.
-        time.sleep(0.02)
+        in_stream_barrier.wait(timeout=5.0)
         tw1 = threading.Thread(target=contending_writer, args=(doc_a,))
         tw2 = threading.Thread(target=contending_writer, args=(doc_b,))
         tw1.start()
         tw2.start()
-        time.sleep(0.02)
-        writers_ready.set()
+        try:
+            wait_for_contention(doc_a, 2)
+            wait_for_contention(doc_b, 2)
+        finally:
+            writers_ready.set()
 
         for t in (t1, t2, tw1, tw2):
             t.join(timeout=10.0)
