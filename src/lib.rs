@@ -1234,7 +1234,7 @@ impl Node {
 
     /// Serialize this node and its subtree to XML.
     fn to_xml(&self, py: Python<'_>) -> PyResult<String> {
-        let detached = DocLock::enter_detached(&self.doc, py);
+        let detached = DocLock::enter_detached(&self.doc, py)?;
         let id = self.id;
         py.detach(move || {
             let guard = detached.try_read()?;
@@ -1252,7 +1252,7 @@ impl Node {
         expand_empty_elements: bool,
     ) -> PyResult<String> {
         let opts = make_write_options(indent, expand_empty_elements, false);
-        let detached = DocLock::enter_detached(&self.doc, py);
+        let detached = DocLock::enter_detached(&self.doc, py)?;
         let id = self.id;
         py.detach(move || {
             let guard = detached.try_read()?;
@@ -1974,7 +1974,11 @@ impl ElementBase {
         let guard = holder.get().shared.read_gil(py)?;
         let list = PyList::empty(py);
         let mut buf = String::new();
+        let mut err: Option<PyErr> = None;
         guard.doc().for_each_attribute(id, |ns, local, _| {
+            if err.is_some() {
+                return;
+            }
             let s = match ns {
                 Some(uri) if !uri.is_empty() => {
                     buf.clear();
@@ -1986,8 +1990,13 @@ impl ElementBase {
                 }
                 _ => PyString::new(py, local),
             };
-            let _ = list.append(s);
+            if let Err(e) = list.append(s) {
+                err = Some(e);
+            }
         });
+        if let Some(e) = err {
+            return Err(e);
+        }
         Ok(list.unbind())
     }
 
@@ -1996,9 +2005,18 @@ impl ElementBase {
         let (holder, id) = self.snapshot_holder_and_id(py);
         let guard = holder.get().shared.read_gil(py)?;
         let list = PyList::empty(py);
+        let mut err: Option<PyErr> = None;
         guard.doc().for_each_attribute(id, |_, _, val| {
-            let _ = list.append(PyString::new(py, val));
+            if err.is_some() {
+                return;
+            }
+            if let Err(e) = list.append(PyString::new(py, val)) {
+                err = Some(e);
+            }
         });
+        if let Some(e) = err {
+            return Err(e);
+        }
         Ok(list.unbind())
     }
 
@@ -2008,7 +2026,11 @@ impl ElementBase {
         let guard = holder.get().shared.read_gil(py)?;
         let list = PyList::empty(py);
         let mut buf = String::new();
+        let mut err: Option<PyErr> = None;
         guard.doc().for_each_attribute(id, |ns, local, val| {
+            if err.is_some() {
+                return;
+            }
             let k = match ns {
                 Some(uri) if !uri.is_empty() => {
                     buf.clear();
@@ -2021,10 +2043,18 @@ impl ElementBase {
                 _ => PyString::new(py, local),
             };
             let v = PyString::new(py, val);
-            if let Ok(pair) = PyTuple::new(py, [k.as_any(), v.as_any()]) {
-                let _ = list.append(pair);
+            match PyTuple::new(py, [k.as_any(), v.as_any()]) {
+                Ok(pair) => {
+                    if let Err(e) = list.append(pair) {
+                        err = Some(e);
+                    }
+                }
+                Err(e) => err = Some(e),
             }
         });
+        if let Some(e) = err {
+            return Err(e);
+        }
         Ok(list.unbind())
     }
 
@@ -2035,7 +2065,7 @@ impl ElementBase {
         let filter = desc_filter_from_py_tag(tag.as_ref())?;
         let shared = self.shared_doc();
         let start = NodeId::new(self.node_id.get());
-        let detached = DocLock::enter_detached(&shared, py);
+        let detached = DocLock::enter_detached(&shared, py)?;
         py.detach(move || {
             let guard = detached.try_read()?;
             let (mode, ns, local) = filter.as_scan_args();
@@ -2053,7 +2083,7 @@ impl ElementBase {
         let filter = desc_filter_from_py_tag(tag.as_ref())?;
         let shared = self.shared_doc();
         let start = NodeId::new(self.node_id.get());
-        let detached = DocLock::enter_detached(&shared, py);
+        let detached = DocLock::enter_detached(&shared, py)?;
         py.detach(move || {
             let guard = detached.try_read()?;
             let (mode, ns, local) = filter.as_scan_args();
@@ -2080,7 +2110,7 @@ impl ElementBase {
         let filter = desc_filter_from_py_tag(tag.as_ref())?;
         let shared = self.shared_doc();
         let start = NodeId::new(self.node_id.get());
-        let detached = DocLock::enter_detached(&shared, py);
+        let detached = DocLock::enter_detached(&shared, py)?;
         py.detach(move || {
             let guard = detached.try_read().map_err(BulkScanError::Runtime)?;
             sum_int_attr_detached(guard.doc(), start, &filter, attr_ns.as_deref(), &attr_local)
@@ -2101,7 +2131,7 @@ impl ElementBase {
         let filter = desc_filter_from_py_tag(tag.as_ref())?;
         let shared = self.shared_doc();
         let start = NodeId::new(self.node_id.get());
-        let detached = DocLock::enter_detached(&shared, py);
+        let detached = DocLock::enter_detached(&shared, py)?;
         py.detach(move || {
             let guard = detached.try_read()?;
             Ok(collect_attr_detached(
@@ -2126,7 +2156,7 @@ impl ElementBase {
         let filter = desc_filter_from_py_tag(tag.as_ref())?;
         let shared = self.shared_doc();
         let start = NodeId::new(self.node_id.get());
-        let detached = DocLock::enter_detached(&shared, py);
+        let detached = DocLock::enter_detached(&shared, py)?;
         py.detach(move || {
             let guard = detached.try_read()?;
             Ok(collect_text_detached(guard.doc(), start, &filter))
@@ -2152,7 +2182,7 @@ impl ElementBase {
         let (attr_ns, attr_local) = split_etree_key_py(&key)?;
         let shared = self.shared_doc();
         let start = NodeId::new(self.node_id.get());
-        let detached = DocLock::enter_detached(&shared, py);
+        let detached = DocLock::enter_detached(&shared, py)?;
         py.detach(move || {
             let guard = detached.try_read()?;
             Ok(collect_grouped_text_detached(
@@ -2200,12 +2230,12 @@ impl ElementBase {
                 None => {
                     let built = build_nsmap_dict(py, h_ref, doc, pid)?;
                     let copy = built.copy()?;
-                    unsafe {
+                    let _old_cached = unsafe {
                         let st = &mut *h_ref.state.get();
                         st.nsmap_cache_node = Some(pid.index());
                         st.nsmap_cache_gen = mut_gen;
-                        st.nsmap_cache_dict = Some(built.unbind());
-                    }
+                        std::mem::replace(&mut st.nsmap_cache_dict, Some(built.unbind()))
+                    };
                     copy
                 }
             };
@@ -2215,22 +2245,25 @@ impl ElementBase {
             return Ok(base_dict.unbind());
         }
 
-        unsafe {
+        let cached = unsafe {
             let st = &*h_ref.state.get();
             if st.nsmap_cache_gen == mut_gen && st.nsmap_cache_node == Some(id.index()) {
-                if let Some(ref d) = st.nsmap_cache_dict {
-                    return Ok(d.bind(py).copy()?.unbind());
-                }
+                st.nsmap_cache_dict.as_ref().map(|d| d.clone_ref(py))
+            } else {
+                None
             }
+        };
+        if let Some(d) = cached {
+            return Ok(d.bind(py).copy()?.unbind());
         }
         let built = build_nsmap_dict(py, h_ref, doc, id)?;
         let copy = built.copy()?;
-        unsafe {
+        let _old_cached = unsafe {
             let st = &mut *h_ref.state.get();
             st.nsmap_cache_node = Some(id.index());
             st.nsmap_cache_gen = mut_gen;
-            st.nsmap_cache_dict = Some(built.unbind());
-        }
+            std::mem::replace(&mut st.nsmap_cache_dict, Some(built.unbind()))
+        };
         Ok(copy.unbind())
     }
 
@@ -4836,7 +4869,7 @@ impl IterParse {
             let cell = slf.borrow();
             (
                 Arc::clone(&cell.state),
-                DocLock::enter_detached(&cell.doc, py),
+                DocLock::enter_detached(&cell.doc, py)?,
             )
         };
         let yielded = py
@@ -5094,7 +5127,7 @@ impl Document {
         include_doctype: bool,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let opts = make_write_options(indent, expand_empty_elements, include_doctype);
-        let detached = DocLock::enter_detached(&self.inner, py);
+        let detached = DocLock::enter_detached(&self.inner, py)?;
         let xml = py
             .detach(move || {
                 let guard = detached.try_read()?;
@@ -5226,7 +5259,7 @@ impl Document {
         let incl_owned = inclusive_prefixes.unwrap_or_default();
         let id_owned = id_attrs.unwrap_or_default();
         let initial_owned = initial_ids.unwrap_or_default();
-        let detached = DocLock::enter_detached(&self.inner, py);
+        let detached = DocLock::enter_detached(&self.inner, py)?;
         let result = py
             .detach(move || {
                 let guard = detached.try_read().map_err(|msg| {
@@ -5336,7 +5369,7 @@ impl Document {
                 return Ok(());
             }
         }
-        let detached = DocLock::enter_detached(&self.inner, py);
+        let detached = DocLock::enter_detached(&self.inner, py)?;
         py.detach(move || {
             let mut guard = detached.try_write()?;
             guard.with_doc_mut(|_input, doc| {
@@ -5606,7 +5639,7 @@ impl Document {
 
     /// Serialize the document to a compact XML string.
     fn to_xml(&self, py: Python<'_>) -> PyResult<String> {
-        let detached = DocLock::enter_detached(&self.inner, py);
+        let detached = DocLock::enter_detached(&self.inner, py)?;
         py.detach(move || {
             let guard = detached.try_read()?;
             Ok(guard.doc().to_xml())
@@ -5624,7 +5657,7 @@ impl Document {
         include_doctype: bool,
     ) -> PyResult<String> {
         let opts = make_write_options(indent, expand_empty_elements, include_doctype);
-        let detached = DocLock::enter_detached(&self.inner, py);
+        let detached = DocLock::enter_detached(&self.inner, py)?;
         py.detach(move || {
             let guard = detached.try_read()?;
             Ok(guard.doc().to_xml_with_options(&opts))
@@ -5634,7 +5667,7 @@ impl Document {
 
     /// Write the document to a file.
     fn write_to_file(&self, py: Python<'_>, path: &str) -> PyResult<()> {
-        let detached = DocLock::enter_detached(&self.inner, py);
+        let detached = DocLock::enter_detached(&self.inner, py)?;
         let path = path.to_string();
         py.detach(move || {
             let guard = detached.try_read().map_err(str::to_owned)?;
@@ -5995,7 +6028,7 @@ impl XsdValidator {
     ///
     /// Returns a list of ValidationError objects. An empty list means valid.
     fn validate(&self, py: Python<'_>, doc: &Document) -> PyResult<Vec<ValidationErrorPy>> {
-        let detached = DocLock::enter_detached(&doc.inner, py);
+        let detached = DocLock::enter_detached(&doc.inner, py)?;
         let validator = &self.inner;
         let errors = py
             .detach(move || {
@@ -6015,7 +6048,7 @@ impl XsdValidator {
 
     /// Validate one element natively, without an XML round trip.
     fn validate_node(&self, py: Python<'_>, node: &Node) -> PyResult<Vec<ValidationErrorPy>> {
-        let detached = DocLock::enter_detached(&node.doc, py);
+        let detached = DocLock::enter_detached(&node.doc, py)?;
         let id = node.id;
         let validator = &self.inner;
         let errors = py
@@ -6107,7 +6140,7 @@ impl XsdValidator {
 
     /// Check if an XML document is valid. Returns True/False.
     fn is_valid(&self, py: Python<'_>, doc: &Document) -> PyResult<bool> {
-        let detached = DocLock::enter_detached(&doc.inner, py);
+        let detached = DocLock::enter_detached(&doc.inner, py)?;
         let validator = &self.inner;
         py.detach(move || {
             let inner_doc = detached.try_read()?;
@@ -6468,7 +6501,7 @@ impl Xslt {
         string_parameters: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<String> {
         let params = xslt_parameters(parameters, string_parameters)?;
-        let detached = DocLock::enter_detached(&document.inner, py);
+        let detached = DocLock::enter_detached(&document.inner, py)?;
         let sheet = &self.inner;
         let res = py.detach(move || {
             let mut guard = detached.try_write().map_err(Err)?;
@@ -7082,7 +7115,7 @@ fn etree_tostring(
     let shared = el.shared_doc();
     let id = NodeId::new(el.node_id.get());
     let opts = make_write_options(if pretty_print { Some("  ") } else { None }, false, false);
-    let detached = DocLock::enter_detached(&shared, py);
+    let detached = DocLock::enter_detached(&shared, py)?;
     let needs_qualify = py
         .detach(move || {
             let guard = detached.try_read()?;
@@ -7686,7 +7719,7 @@ impl Node {
         opts: &XmlWriteOptions,
         ascii: bool,
     ) -> PyResult<()> {
-        let detached = DocLock::enter_detached(&self.doc, py);
+        let detached = DocLock::enter_detached(&self.doc, py)?;
         let id = self.id;
         py.detach(move || {
             let guard = detached.try_read()?;

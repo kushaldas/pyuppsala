@@ -2548,3 +2548,161 @@ def test_concurrent_move_while_reading_and_streaming():
             t.join(timeout=10.0)
             assert not t.is_alive(), "thread deadlocked during concurrent move + read"
     assert not errors, f"unexpected concurrent move/read errors: {errors!r}"
+
+
+def test_gc_reentrant_mutation_during_gil_read_rejected():
+    """GC callbacks or `__del__` finalizers triggered by Python allocations
+    inside `items()`, `keys()`, `values()`, and `nsmap` must fail fast with
+    `RuntimeError` if they attempt to mutate or start a detached operation on
+    the borrowed document, while allowing reentrant reads and dead-proxy cleanup."""
+    import gc
+    import sys
+
+    attrs_xml = " ".join(f'a{i}="val{i}"' for i in range(64))
+    xml = f'<ns:root xmlns:ns="urn:t" {attrs_xml}><child/><dead1/><dead2/></ns:root>'.encode()
+    expected_items = [(f"a{i}", f"val{i}") for i in range(64)]
+    expected_keys = [f"a{i}" for i in range(64)]
+    expected_values = [f"val{i}" for i in range(64)]
+    # CPython < 3.12 runs cyclic GC synchronously inside `_PyObject_GC_Alloc`
+    # (e.g. `PyTuple_New`, `PyList_New`, `PyDict_New`); CPython >= 3.12 defers
+    # allocation-triggered GC to the bytecode eval breaker after C calls return.
+    sync_alloc_gc = sys.version_info < (3, 12)
+
+    old_threshold = gc.get_threshold()
+    old_enabled = gc.isenabled()
+
+    # 1. Reentrant clear() / detached op via gc.callbacks during items(), keys(),
+    #    values(), and nsmap (both cache miss and cache hit) must raise RuntimeError
+    #    while reentrant reads succeed and the outer operation returns intact data.
+    #    Invoke the C methods/properties directly (no Python wrapper frame between
+    #    `gc.set_threshold(1, 1, 1)` and entering Rust) so GC triggers inside the
+    #    native allocation on CPython < 3.12.
+    for name, expected in (
+        ("items", expected_items),
+        ("keys", expected_keys),
+        ("values", expected_values),
+        ("nsmap_miss", {"ns": "urn:t"}),
+        ("nsmap_hit", {"ns": "urn:t"}),
+    ):
+        el = P.fromstring(xml)
+        if name == "nsmap_hit":
+            assert el.nsmap == {"ns": "urn:t"}
+
+        seen = {
+            "fired": False,
+            "write_err": None,
+            "detached_err": None,
+            "read_tag": None,
+            "read_attr": None,
+        }
+
+        def callback(phase, _info, target=el, bucket=seen):
+            if phase != "start" or bucket["fired"]:
+                return
+            bucket["fired"] = True
+            # Reentrant read on the same document must succeed.
+            bucket["read_tag"] = target.tag
+            bucket["read_attr"] = target.get("a0")
+            # Reentrant mutation must fail fast with RuntimeError while borrowed.
+            try:
+                target.clear()
+            except RuntimeError as exc:
+                bucket["write_err"] = exc
+            # Reentrant detached operation must fail fast while borrowed.
+            try:
+                target._holder.doc.to_xml()
+            except RuntimeError as exc:
+                bucket["detached_err"] = exc
+
+        gc.collect()
+        gc.callbacks.append(callback)
+        gc.enable()
+        gc.set_threshold(1, 1, 1)
+        try:
+            if name == "items":
+                result = el.items()
+            elif name == "keys":
+                result = el.keys()
+            elif name == "values":
+                result = el.values()
+            else:
+                result = el.nsmap
+        finally:
+            gc.set_threshold(*old_threshold)
+            if callback in gc.callbacks:
+                gc.callbacks.remove(callback)
+            if not old_enabled:
+                gc.disable()
+
+        assert result == expected, f"unexpected result for {name}"
+        if sync_alloc_gc:
+            assert seen["fired"], f"GC callback did not fire during {name}"
+            assert seen["read_tag"] == "{urn:t}root", f"reentrant read tag failed in {name}"
+            assert seen["read_attr"] == "val0", f"reentrant read attr failed in {name}"
+            assert isinstance(seen["write_err"], RuntimeError), (
+                f"expected RuntimeError on reentrant clear() during {name}, got {seen['write_err']!r}"
+            )
+            assert isinstance(seen["detached_err"], RuntimeError), (
+                f"expected RuntimeError on reentrant detached op during {name}, got {seen['detached_err']!r}"
+            )
+            # Document and element remain intact and usable after the borrow drops.
+            assert el.items() == expected_items
+            assert el._holder.doc.to_xml().startswith("<ns:root")
+        elif seen["fired"] and seen["write_err"] is not None:
+            assert isinstance(seen["write_err"], RuntimeError)
+            assert el.items() == expected_items
+        else:
+            # On CPython >= 3.12, eval-breaker GC runs after the C call returns;
+            # either way the document must remain valid and usable afterwards.
+            assert el._holder.doc.to_xml().startswith("<ns:root")
+
+    # 2. Reentrant clear() from a __del__ finalizer on a cyclic object collected
+    #    during el.items() must also fail fast with RuntimeError, and collecting
+    #    dead ElementBase proxies from the same document must succeed cleanly.
+    el = P.fromstring(xml)
+    finalizer_errors = []
+    finalizer_ran = []
+
+    class MutatingCycle:
+        def __init__(self, target):
+            self.target = target
+            self.self_ref = self
+
+        def __del__(self):
+            finalizer_ran.append(True)
+            try:
+                self.target.clear()
+            except RuntimeError as exc:
+                finalizer_errors.append(exc)
+
+    # Create cyclic garbage carrying both a __del__ mutator and dead child proxies
+    # from the same document (whose ElementBase::drop mutates HolderState).
+    dead_proxies = [el[1], el[2]]
+    dead_cycle = [dead_proxies]
+    dead_cycle.append(dead_cycle)
+    del dead_proxies, dead_cycle
+
+    MutatingCycle(el)
+
+    gc.enable()
+    gc.set_threshold(1, 1, 1)
+    try:
+        items = el.items()
+        nsmap = el.nsmap
+    finally:
+        gc.set_threshold(*old_threshold)
+        if not old_enabled:
+            gc.disable()
+
+    assert items == expected_items
+    assert nsmap == {"ns": "urn:t"}
+    if sync_alloc_gc:
+        assert len(finalizer_errors) == 1
+        assert isinstance(finalizer_errors[0], RuntimeError)
+        assert el.items() == expected_items
+    elif finalizer_errors:
+        assert isinstance(finalizer_errors[0], RuntimeError)
+    # After items() returns, clear() works normally again.
+    el.clear()
+    assert el.items() == []
+    assert len(el) == 0

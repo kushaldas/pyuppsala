@@ -314,7 +314,9 @@ const WRITER_WAITING: i32 = 1 << 30;
 const READER_MASK: i32 = WRITER_WAITING - 1;
 
 const REENTRANT_WRITE_ERR: &str =
-    "Cannot mutate Document while an active streaming or detached operation holds a lock on it";
+    "Cannot mutate Document while an active borrow or detached operation holds a lock on it";
+const REENTRANT_BORROW_ERR: &str =
+    "Cannot access Document while an active conflicting borrow is held on it";
 const NESTED_LOCK_ORDER_ERR: &str =
     "Cannot acquire contended Document lock out of canonical lock order while holding another Document lock";
 
@@ -372,13 +374,17 @@ fn can_block_for_lock(target_addr: usize) -> bool {
 /// Reader/writer lock optimized for Python extensions:
 /// - When no detached (off-GIL) thread is accessing this document
 ///   (`detached_active == 0`), a GIL-holding thread acquires a read or write
-///   guard with a single `Acquire` load (1 `MOV` on x86_64, ~0.3 ns, zero
-///   atomic RMWs, zero libc `pthread_mutex_lock`).
-/// - Whenever any thread enters `py.detach` for this document, it increments
-///   `detached_active` *before* releasing the GIL and decrements it *after*
-///   dropping its detached lock guard. While `detached_active > 0`, both GIL
-///   and detached threads use the atomic reader/writer lock with `Condvar`
-///   blocking on contention.
+///   guard with a single `Acquire` load and a non-atomic GIL-serialized borrow
+///   counter (`gil_borrows`) on the same cache line (~0.5 ns, zero atomic
+///   RMWs, zero libc `pthread_mutex_lock`). Conflicting re-entrant borrows
+///   (such as a GC callback or finalizer calling `el.clear()` during
+///   `el.items()`) and re-entrant `enter_detached` calls while a fast-path
+///   borrow is active fail fast with `RuntimeError`.
+/// - Whenever any thread enters `py.detach` for this document, it verifies
+///   `gil_borrows == 0` and increments `detached_active` *before* releasing
+///   the GIL, and decrements it *after* dropping its detached lock guard.
+///   While `detached_active > 0`, both GIL and detached threads use the atomic
+///   reader/writer lock with `Condvar` blocking on contention.
 /// - Contended GIL-side acquisitions release the GIL via `py.detach` before
 ///   sleeping on the `Condvar`, preventing GIL/lock inversion deadlocks with
 ///   detached operations that re-acquire the GIL for callbacks (such as
@@ -386,6 +392,12 @@ fn can_block_for_lock(target_addr: usize) -> bool {
 ///   callbacks fail fast with `RuntimeError` instead of self-deadlocking.
 pub(crate) struct DocLock<T> {
     detached_active: AtomicU32,
+    /// Active GIL fast-path borrows: `0` = none, `> 0` = reader count, `-1` = writer.
+    ///
+    /// Invariant: accessed ONLY while holding the Python GIL (`Python<'_>`),
+    /// and strictly mutually exclusive with `detached_active > 0` (checked
+    /// under the GIL before incrementing `detached_active` in `enter_detached`).
+    gil_borrows: UnsafeCell<i32>,
     state: AtomicI32,
     wait_mu: Mutex<()>,
     wait_cv: Condvar,
@@ -439,10 +451,20 @@ impl<T> Deref for DocReadGuard<'_, T> {
 impl<T> Drop for DocReadGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
+        let lock = self.lock_ref();
         if self.atomic {
-            let lock = self.lock_ref();
             release_lock_held(lock.addr(), false);
             lock.unlock_read_atomic();
+        } else {
+            // SAFETY: Fast-path guards are only created while holding the GIL
+            // when `detached_active == 0`, are `!Send`/`!Sync`, and cannot be
+            // dropped off-GIL. `enter_detached` rejects new detached tokens
+            // while `gil_borrows != 0`, keeping all accesses GIL-serialized.
+            unsafe {
+                let b = lock.gil_borrows.get();
+                debug_assert!(*b > 0);
+                *b -= 1;
+            }
         }
     }
 }
@@ -499,10 +521,17 @@ impl<T> DerefMut for DocWriteGuard<'_, T> {
 impl<T> Drop for DocWriteGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
+        let lock = self.lock_ref();
         if self.atomic {
-            let lock = self.lock_ref();
             release_lock_held(lock.addr(), true);
             lock.unlock_write_atomic();
+        } else {
+            // SAFETY: Same GIL-serialized invariant as `DocReadGuard::drop`.
+            unsafe {
+                let b = lock.gil_borrows.get();
+                debug_assert_eq!(*b, -1);
+                *b = 0;
+            }
         }
     }
 }
@@ -578,6 +607,7 @@ impl<T> DocLock<T> {
     pub(crate) fn new(val: T) -> Self {
         DocLock {
             detached_active: AtomicU32::new(0),
+            gil_borrows: UnsafeCell::new(0),
             state: AtomicI32::new(0),
             wait_mu: Mutex::new(()),
             wait_cv: Condvar::new(),
@@ -590,14 +620,115 @@ impl<T> DocLock<T> {
         self as *const Self as usize
     }
 
+    /// Try to acquire a GIL-serialized fast-path read guard.
+    ///
+    /// # Safety
+    /// Caller must hold the Python GIL and have observed `detached_active == 0`.
+    #[inline(always)]
+    unsafe fn try_read_gil_fast_raw(&self) -> Result<DocReadGuard<'_, T>, &'static str> {
+        let b = self.gil_borrows.get();
+        let cur = *b;
+        if cur < 0 || cur == i32::MAX {
+            return Err(REENTRANT_BORROW_ERR);
+        }
+        *b = cur + 1;
+        Ok(DocReadGuard::fast(self))
+    }
+
+    /// Try to acquire a GIL-serialized fast-path write guard.
+    ///
+    /// # Safety
+    /// Caller must hold the Python GIL and have observed `detached_active == 0`.
+    #[inline(always)]
+    unsafe fn try_write_gil_fast_raw(&self) -> Result<DocWriteGuard<'_, T>, &'static str> {
+        let b = self.gil_borrows.get();
+        if *b != 0 {
+            return Err(REENTRANT_WRITE_ERR);
+        }
+        *b = -1;
+        Ok(DocWriteGuard::fast(self))
+    }
+
+    /// Try to acquire fast-path `(read, write)` guards on two distinct documents.
+    ///
+    /// # Safety
+    /// Caller must hold the Python GIL and have observed `detached_active == 0`
+    /// on both `src` and `dst`.
+    #[inline(always)]
+    unsafe fn try_lock_read_write_gil_fast_raw<'a>(
+        src: &'a Arc<Self>,
+        dst: &'a Arc<Self>,
+    ) -> Result<(DocReadGuard<'a, T>, DocWriteGuard<'a, T>), &'static str> {
+        if Arc::ptr_eq(src, dst) {
+            return Err(REENTRANT_WRITE_ERR);
+        }
+        let sb = src.gil_borrows.get();
+        let db = dst.gil_borrows.get();
+        let s_cur = *sb;
+        if s_cur < 0 || s_cur == i32::MAX || *db != 0 {
+            return Err(REENTRANT_WRITE_ERR);
+        }
+        *sb = s_cur + 1;
+        *db = -1;
+        Ok((DocReadGuard::fast(src), DocWriteGuard::fast(dst)))
+    }
+
+    /// Try to acquire fast-path `(read, read)` guards on two documents.
+    ///
+    /// # Safety
+    /// Caller must hold the Python GIL and have observed `detached_active == 0`
+    /// on both `a` and `b`.
+    #[inline(always)]
+    unsafe fn try_lock_two_read_gil_fast_raw<'a>(
+        a: &'a Arc<Self>,
+        b: &'a Arc<Self>,
+    ) -> Result<(DocReadGuard<'a, T>, DocReadGuard<'a, T>), &'static str> {
+        if Arc::ptr_eq(a, b) {
+            let ab = a.gil_borrows.get();
+            let cur = *ab;
+            if cur < 0 || cur > i32::MAX - 2 {
+                return Err(REENTRANT_BORROW_ERR);
+            }
+            *ab = cur + 2;
+        } else {
+            let ab = a.gil_borrows.get();
+            let bb = b.gil_borrows.get();
+            let a_cur = *ab;
+            let b_cur = *bb;
+            if a_cur < 0 || a_cur == i32::MAX || b_cur < 0 || b_cur == i32::MAX {
+                return Err(REENTRANT_BORROW_ERR);
+            }
+            *ab = a_cur + 1;
+            *bb = b_cur + 1;
+        }
+        Ok((DocReadGuard::fast(a), DocReadGuard::fast(b)))
+    }
+
+    /// Check that no GIL fast-path borrow is active and increment
+    /// `detached_active` to produce a `DetachedDoc`.
+    ///
+    /// # Safety
+    /// Caller must hold the Python GIL.
+    #[inline]
+    unsafe fn try_enter_detached_raw(arc: &Arc<Self>) -> Result<DetachedDoc<T>, &'static str> {
+        if *arc.gil_borrows.get() != 0 {
+            return Err(REENTRANT_BORROW_ERR);
+        }
+        arc.detached_active.fetch_add(1, Ordering::AcqRel);
+        Ok(DetachedDoc {
+            arc: Arc::clone(arc),
+        })
+    }
+
     /// Acquire a read guard while holding the Python GIL.
     ///
+    /// Rejects re-entrant reads while a GIL fast-path write borrow is active.
     /// Releases the GIL if contended with an active detached operation so
     /// callbacks that re-acquire the GIL cannot deadlock. Re-entrant reads on
     /// the same thread bypass `WRITER_WAITING`. Nested contended reads that
     /// would violate the ascending address lock order fail fast with
     /// `RuntimeError`. Keeps `detached_active > 0` until the atomic guard
-    /// drops so no concurrent GIL thread can take the untracked fast path.
+    /// drops so no concurrent GIL thread can take the fast path.
     #[inline(always)]
     pub(crate) fn read_gil<'a>(
         self: &'a Arc<Self>,
@@ -607,22 +738,25 @@ impl<T> DocLock<T> {
         T: Send + Sync,
     {
         if self.detached_active.load(Ordering::Acquire) == 0 {
-            return Ok(DocReadGuard::fast(self));
+            // SAFETY: `py` proves the GIL is held and `detached_active == 0`.
+            return unsafe { self.try_read_gil_fast_raw() }.map_err(PyRuntimeError::new_err);
         }
-        let detached = DocLock::enter_detached(self, py);
+        let detached = DocLock::enter_detached(self, py)?;
         DocLock::read_gil_with_detached(detached, py)
     }
 
     /// Acquire a write guard while holding the Python GIL.
     ///
-    /// Returns `RuntimeError` if the current thread already holds a lock on
-    /// this document (for example, a mutation attempted from inside a
-    /// `Document._stream_c14n` callback) or if blocking would violate the
-    /// global lock order relative to locks already held by this thread. When
-    /// another thread holds the lock, releases the GIL while waiting so
-    /// detached threads needing the GIL can finish without deadlocking. Keeps
-    /// `detached_active > 0` until the atomic guard drops so no concurrent GIL
-    /// thread can take the untracked fast path.
+    /// Returns `RuntimeError` if any GIL fast-path borrow is active on this
+    /// document (for example, a GC finalizer or callback mutating a document
+    /// being read by `ElementBase::items()`), if the current thread already
+    /// holds an atomic lock on this document (e.g., from a `_stream_c14n`
+    /// callback), or if blocking would violate the global lock order relative
+    /// to locks already held by this thread. When another thread holds the
+    /// lock, releases the GIL while waiting so detached threads needing the
+    /// GIL can finish without deadlocking. Keeps `detached_active > 0` until
+    /// the atomic guard drops so no concurrent GIL thread can take the fast
+    /// path.
     #[inline(always)]
     pub(crate) fn write_gil<'a>(
         self: &'a Arc<Self>,
@@ -632,16 +766,17 @@ impl<T> DocLock<T> {
         T: Send + Sync,
     {
         if self.detached_active.load(Ordering::Acquire) == 0 {
-            return Ok(DocWriteGuard::fast(self));
+            // SAFETY: `py` proves the GIL is held and `detached_active == 0`.
+            return unsafe { self.try_write_gil_fast_raw() }.map_err(PyRuntimeError::new_err);
         }
-        let detached = DocLock::enter_detached(self, py);
+        let detached = DocLock::enter_detached(self, py)?;
         DocLock::write_gil_with_detached(detached, py)
     }
 
     /// Lock two distinct documents (`src` for reading, `dst` for writing) in
     /// canonical `Arc` address order while holding the GIL.
     ///
-    /// Takes the zero-atomic fast path only when *both* documents have
+    /// Takes the GIL-tracked fast path only when *both* documents have
     /// `detached_active == 0` (neither can release the GIL). Otherwise marks
     /// both documents detached up front and acquires tracked atomic guards so
     /// an earlier guard is never left untracked if the second lock releases the
@@ -656,16 +791,21 @@ impl<T> DocLock<T> {
     where
         T: Send + Sync,
     {
+        if Arc::ptr_eq(src, dst) {
+            return Err(PyRuntimeError::new_err(REENTRANT_WRITE_ERR));
+        }
         if src.detached_active.load(Ordering::Acquire) == 0
             && dst.detached_active.load(Ordering::Acquire) == 0
         {
-            return Ok((DocReadGuard::fast(src), DocWriteGuard::fast(dst)));
+            // SAFETY: `py` proves the GIL is held and both documents have `detached_active == 0`.
+            return unsafe { DocLock::try_lock_read_write_gil_fast_raw(src, dst) }
+                .map_err(PyRuntimeError::new_err);
         }
         if current_thread_holds_lock(dst.addr()).is_some() {
             return Err(PyRuntimeError::new_err(REENTRANT_WRITE_ERR));
         }
-        let d_src = DocLock::enter_detached(src, py);
-        let d_dst = DocLock::enter_detached(dst, py);
+        let d_src = DocLock::enter_detached(src, py)?;
+        let d_dst = DocLock::enter_detached(dst, py)?;
         if Arc::as_ptr(dst) < Arc::as_ptr(src) {
             let d = DocLock::write_gil_with_detached(d_dst, py)?;
             let s = DocLock::read_gil_with_detached(d_src, py)?;
@@ -693,10 +833,12 @@ impl<T> DocLock<T> {
         if a.detached_active.load(Ordering::Acquire) == 0
             && b.detached_active.load(Ordering::Acquire) == 0
         {
-            return Ok((DocReadGuard::fast(a), DocReadGuard::fast(b)));
+            // SAFETY: `py` proves the GIL is held and both documents have `detached_active == 0`.
+            return unsafe { DocLock::try_lock_two_read_gil_fast_raw(a, b) }
+                .map_err(PyRuntimeError::new_err);
         }
-        let d_a = DocLock::enter_detached(a, py);
-        let d_b = DocLock::enter_detached(b, py);
+        let d_a = DocLock::enter_detached(a, py)?;
+        let d_b = DocLock::enter_detached(b, py)?;
         if Arc::as_ptr(b) < Arc::as_ptr(a) {
             let gb = DocLock::read_gil_with_detached(d_b, py)?;
             let ga = DocLock::read_gil_with_detached(d_a, py)?;
@@ -773,12 +915,15 @@ impl<T> DocLock<T> {
     }
 
     /// Prepare a `DetachedDoc` token *before* calling `py.detach(...)`.
+    ///
+    /// Fails fast with `RuntimeError` if a GIL fast-path borrow is currently
+    /// active on this document so off-GIL threads can never overlap with an
+    /// active GIL-side borrow.
     #[inline]
-    pub(crate) fn enter_detached(arc: &Arc<Self>, _py: Python<'_>) -> DetachedDoc<T> {
-        arc.detached_active.fetch_add(1, Ordering::AcqRel);
-        DetachedDoc {
-            arc: Arc::clone(arc),
-        }
+    pub(crate) fn enter_detached(arc: &Arc<Self>, _py: Python<'_>) -> PyResult<DetachedDoc<T>> {
+        // SAFETY: `_py` proves the GIL is held; `gil_borrows` is only ever
+        // accessed while holding the GIL.
+        unsafe { DocLock::try_enter_detached_raw(arc) }.map_err(PyRuntimeError::new_err)
     }
 
     /// Non-blocking atomic read attempt (also handles same-thread re-entrant reads).
@@ -1449,5 +1594,97 @@ mod tests {
         let t2_err = t2.join().expect("descending thread completed");
         assert_eq!(t2_err, Some(NESTED_LOCK_ORDER_ERR));
         assert_eq!(*high.lock_read_atomic(), 77);
+    }
+
+    /// Regression test: GIL fast-path borrows are tracked so conflicting
+    /// re-entrant borrows (e.g., write during read, read/write during write, or
+    /// `enter_detached` during any active fast borrow) fail fast without UB.
+    #[test]
+    fn doc_lock_gil_fast_path_tracks_borrows_and_rejects_conflicts() {
+        let a = Arc::new(DocLock::new(10usize));
+        let b = Arc::new(DocLock::new(20usize));
+
+        // Nested fast reads succeed; conflicting fast write and enter_detached fail.
+        {
+            let r1 = unsafe { a.try_read_gil_fast_raw() }.expect("first fast read");
+            let r2 = unsafe { a.try_read_gil_fast_raw() }.expect("nested fast read");
+            assert_eq!(*r1, 10);
+            assert_eq!(*r2, 10);
+            assert_eq!(
+                unsafe { a.try_write_gil_fast_raw() }.err(),
+                Some(REENTRANT_WRITE_ERR)
+            );
+            assert_eq!(
+                unsafe { DocLock::try_enter_detached_raw(&a) }.err(),
+                Some(REENTRANT_BORROW_ERR)
+            );
+            assert_eq!(a.detached_active.load(Ordering::Acquire), 0);
+            drop(r2);
+            // Still one active reader.
+            assert_eq!(
+                unsafe { a.try_write_gil_fast_raw() }.err(),
+                Some(REENTRANT_WRITE_ERR)
+            );
+            drop(r1);
+        }
+
+        // Fast write rejects concurrent fast read, fast write, and enter_detached.
+        {
+            let mut w = unsafe { a.try_write_gil_fast_raw() }.expect("fast write after reads drop");
+            *w = 11;
+            assert_eq!(
+                unsafe { a.try_read_gil_fast_raw() }.err(),
+                Some(REENTRANT_BORROW_ERR)
+            );
+            assert_eq!(
+                unsafe { a.try_write_gil_fast_raw() }.err(),
+                Some(REENTRANT_WRITE_ERR)
+            );
+            assert_eq!(
+                unsafe { DocLock::try_enter_detached_raw(&a) }.err(),
+                Some(REENTRANT_BORROW_ERR)
+            );
+            assert_eq!(a.detached_active.load(Ordering::Acquire), 0);
+        }
+
+        // Multi-doc fast-path helpers reject same-doc read/write and conflicting
+        // borrows without leaking any counter increments.
+        assert_eq!(
+            unsafe { DocLock::try_lock_read_write_gil_fast_raw(&a, &a) }.err(),
+            Some(REENTRANT_WRITE_ERR)
+        );
+        {
+            let _rb = unsafe { b.try_read_gil_fast_raw() }.expect("read b");
+            assert_eq!(
+                unsafe { DocLock::try_lock_read_write_gil_fast_raw(&a, &b) }.err(),
+                Some(REENTRANT_WRITE_ERR)
+            );
+            // `a` must not have a leaked borrow count after failure on `b`.
+            let mut wa = unsafe { a.try_write_gil_fast_raw() }.expect("a still unborrowed");
+            *wa = 12;
+        }
+        {
+            let (ra1, ra2) =
+                unsafe { DocLock::try_lock_two_read_gil_fast_raw(&a, &a) }.expect("same-doc 2x read");
+            assert_eq!(*ra1, 12);
+            assert_eq!(*ra2, 12);
+            assert_eq!(
+                unsafe { a.try_write_gil_fast_raw() }.err(),
+                Some(REENTRANT_WRITE_ERR)
+            );
+            drop(ra1);
+            assert_eq!(
+                unsafe { a.try_write_gil_fast_raw() }.err(),
+                Some(REENTRANT_WRITE_ERR)
+            );
+            drop(ra2);
+        }
+
+        // Once all fast borrows drop, enter_detached succeeds normally.
+        let detached = unsafe { DocLock::try_enter_detached_raw(&a) }.expect("enter_detached");
+        assert_eq!(a.detached_active.load(Ordering::Acquire), 1);
+        assert_eq!(*detached.try_read().unwrap(), 12);
+        drop(detached);
+        assert_eq!(a.detached_active.load(Ordering::Acquire), 0);
     }
 }
