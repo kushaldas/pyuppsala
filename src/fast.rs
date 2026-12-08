@@ -5,10 +5,11 @@
 //!   full atomic reader/writer lock when detached threads are active)
 //! - Fast zero-alloc ElementPath pattern parser for common `find`/`findall` queries
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
-use std::cell::UnsafeCell;
+use std::cell::{RefCell, UnsafeCell};
+use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -194,15 +195,20 @@ pub(crate) fn extract_str_backing(
 }
 
 /// Borrow `&str` from a Python `str` without allocating.
+///
+/// The returned `&'a str` is tied to the borrow `&'a Bound<'_, PyString>` so
+/// the reference cannot outlive the `Bound` handle that keeps the Python
+/// string object alive.
 #[inline(always)]
-pub(crate) fn pystr_as_str<'py>(py: Python<'py>, s: &Bound<'py, PyString>) -> PyResult<&'py str> {
+pub(crate) fn pystr_as_str<'a>(py: Python<'_>, s: &'a Bound<'_, PyString>) -> PyResult<&'a str> {
     let mut size: pyo3::ffi::Py_ssize_t = 0;
     // SAFETY: `s` is a valid Python `str` bound to the current GIL token `py`.
     let ptr = unsafe { pyo3::ffi::PyUnicode_AsUTF8AndSize(s.as_ptr(), &mut size) };
     if ptr.is_null() {
         return Err(PyErr::fetch(py));
     }
-    // SAFETY: CPython guarantees valid UTF-8 for the lifetime of `s` (bound to `'py`).
+    // SAFETY: CPython guarantees valid UTF-8 for the lifetime of `s`, and the
+    // returned `&'a str` cannot outlive `&'a Bound<'_, PyString>`.
     Ok(unsafe {
         std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr as *const u8, size as usize))
     })
@@ -300,6 +306,49 @@ const WRITE_LOCKED: i32 = -1;
 const WRITER_WAITING: i32 = 1 << 30;
 const READER_MASK: i32 = WRITER_WAITING - 1;
 
+const REENTRANT_WRITE_ERR: &str =
+    "Cannot mutate Document while an active streaming or detached operation holds a lock on it";
+
+thread_local! {
+    /// Atomically-acquired `DocLock` guards currently held by this thread as
+    /// `(lock_addr, is_write)`. Never touched on the uncontended GIL fast path
+    /// (`detached_active == 0`), so hot `.tag`/`__len__`/`.get` calls pay zero
+    /// thread-local overhead.
+    static HELD_ATOMIC_LOCKS: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn record_lock_held(addr: usize, is_write: bool) {
+    HELD_ATOMIC_LOCKS.with(|cell| cell.borrow_mut().push((addr, is_write)));
+}
+
+#[inline]
+fn release_lock_held(addr: usize, is_write: bool) {
+    HELD_ATOMIC_LOCKS.with(|cell| {
+        let mut v = cell.borrow_mut();
+        if let Some(pos) = v.iter().rposition(|&(a, w)| a == addr && w == is_write) {
+            v.swap_remove(pos);
+        }
+    });
+}
+
+#[inline]
+fn current_thread_holds_lock(addr: usize) -> Option<bool> {
+    HELD_ATOMIC_LOCKS.with(|cell| {
+        let v = cell.borrow();
+        let mut saw_read = false;
+        for &(a, is_write) in v.iter() {
+            if a == addr {
+                if is_write {
+                    return Some(true);
+                }
+                saw_read = true;
+            }
+        }
+        saw_read.then_some(false)
+    })
+}
+
 /// Reader/writer lock optimized for Python extensions:
 /// - When no detached (off-GIL) thread is accessing this document
 ///   (`detached_active == 0`), a GIL-holding thread acquires a read or write
@@ -310,6 +359,11 @@ const READER_MASK: i32 = WRITER_WAITING - 1;
 ///   dropping its detached lock guard. While `detached_active > 0`, both GIL
 ///   and detached threads use the atomic reader/writer lock with `Condvar`
 ///   blocking on contention.
+/// - Contended GIL-side acquisitions release the GIL via `py.detach` before
+///   sleeping on the `Condvar`, preventing GIL/lock inversion deadlocks with
+///   detached operations that re-acquire the GIL for callbacks (such as
+///   `Document._stream_c14n`). Same-thread re-entrant write attempts from
+///   callbacks fail fast with `RuntimeError` instead of self-deadlocking.
 pub(crate) struct DocLock<T> {
     detached_active: AtomicU32,
     state: AtomicI32,
@@ -324,8 +378,19 @@ unsafe impl<T: Send + Sync> Sync for DocLock<T> {}
 
 /// Shared read guard returned by [`DocLock::read_gil`] or [`DetachedDoc::read`].
 pub(crate) struct DocReadGuard<'a, T> {
-    lock: &'a DocLock<T>,
+    lock: *const DocLock<T>,
+    _keep_alive: Option<Arc<DocLock<T>>>,
     atomic: bool,
+    _marker: PhantomData<&'a DocLock<T>>,
+}
+
+impl<T> DocReadGuard<'_, T> {
+    #[inline(always)]
+    fn lock_ref(&self) -> &DocLock<T> {
+        // SAFETY: `lock` is valid for `'a` when `_keep_alive` is `None`, or
+        // kept alive by `_keep_alive` until after `Drop::drop` finishes.
+        unsafe { &*self.lock }
+    }
 }
 
 impl<T> Deref for DocReadGuard<'_, T> {
@@ -334,7 +399,7 @@ impl<T> Deref for DocReadGuard<'_, T> {
     fn deref(&self) -> &T {
         // SAFETY: shared access is guaranteed by either the GIL fast-path
         // (`detached_active == 0` while GIL held) or the atomic reader count.
-        unsafe { &*self.lock.data.get() }
+        unsafe { &*self.lock_ref().data.get() }
     }
 }
 
@@ -342,15 +407,28 @@ impl<T> Drop for DocReadGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
         if self.atomic {
-            self.lock.unlock_read_atomic();
+            let lock = self.lock_ref();
+            release_lock_held(lock.addr(), false);
+            lock.unlock_read_atomic();
         }
     }
 }
 
-/// Exclusive write guard returned by [`DocLock::write_gil`] or [`DetachedDoc::write`].
+/// Exclusive write guard returned by [`DocLock::write_gil`] or [`DetachedDoc::try_write`].
 pub(crate) struct DocWriteGuard<'a, T> {
-    lock: &'a DocLock<T>,
+    lock: *const DocLock<T>,
+    _keep_alive: Option<Arc<DocLock<T>>>,
     atomic: bool,
+    _marker: PhantomData<&'a DocLock<T>>,
+}
+
+impl<T> DocWriteGuard<'_, T> {
+    #[inline(always)]
+    fn lock_ref(&self) -> &DocLock<T> {
+        // SAFETY: `lock` is valid for `'a` when `_keep_alive` is `None`, or
+        // kept alive by `_keep_alive` until after `Drop::drop` finishes.
+        unsafe { &*self.lock }
+    }
 }
 
 impl<T> Deref for DocWriteGuard<'_, T> {
@@ -359,7 +437,7 @@ impl<T> Deref for DocWriteGuard<'_, T> {
     fn deref(&self) -> &T {
         // SAFETY: exclusive access is guaranteed by either the GIL fast-path
         // (`detached_active == 0` while GIL held) or `state == WRITE_LOCKED`.
-        unsafe { &*self.lock.data.get() }
+        unsafe { &*self.lock_ref().data.get() }
     }
 }
 
@@ -368,7 +446,7 @@ impl<T> DerefMut for DocWriteGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: exclusive access is guaranteed by either the GIL fast-path
         // (`detached_active == 0` while GIL held) or `state == WRITE_LOCKED`.
-        unsafe { &mut *self.lock.data.get() }
+        unsafe { &mut *self.lock_ref().data.get() }
     }
 }
 
@@ -376,7 +454,9 @@ impl<T> Drop for DocWriteGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
         if self.atomic {
-            self.lock.unlock_write_atomic();
+            let lock = self.lock_ref();
+            release_lock_held(lock.addr(), true);
+            lock.unlock_write_atomic();
         }
     }
 }
@@ -395,10 +475,15 @@ impl<T> DetachedDoc<T> {
         self.arc.lock_read_atomic()
     }
 
-    /// Acquire an exclusive write guard from an off-GIL thread via the atomic RwLock path.
+    /// Acquire an exclusive write guard from an off-GIL thread via the atomic
+    /// RwLock path, failing fast if the current thread already holds a lock on
+    /// this document (e.g., from a `_stream_c14n` callback).
     #[inline]
-    pub(crate) fn write(&self) -> DocWriteGuard<'_, T> {
-        self.arc.lock_write_atomic()
+    pub(crate) fn try_write(&self) -> Result<DocWriteGuard<'_, T>, &'static str> {
+        if current_thread_holds_lock(self.arc.addr()).is_some() {
+            return Err(REENTRANT_WRITE_ERR);
+        }
+        Ok(self.arc.lock_write_atomic())
     }
 }
 
@@ -422,30 +507,89 @@ impl<T> DocLock<T> {
         }
     }
 
-    /// Acquire a read guard while holding the Python GIL.
     #[inline(always)]
-    pub(crate) fn read_gil<'a>(&'a self, _py: Python<'a>) -> DocReadGuard<'a, T> {
+    fn addr(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    /// Acquire a read guard while holding the Python GIL.
+    ///
+    /// Releases the GIL if contended with an active detached operation so
+    /// callbacks that re-acquire the GIL cannot deadlock. Re-entrant reads on
+    /// the same thread bypass `WRITER_WAITING`.
+    #[inline(always)]
+    pub(crate) fn read_gil<'a>(self: &'a Arc<Self>, py: Python<'a>) -> DocReadGuard<'a, T>
+    where
+        T: Send + Sync,
+    {
         if self.detached_active.load(Ordering::Acquire) == 0 {
             return DocReadGuard {
-                lock: self,
+                lock: &**self,
+                _keep_alive: None,
                 atomic: false,
+                _marker: PhantomData,
             };
         }
-        self.lock_read_atomic()
+        if let Some(guard) = self.try_lock_read_atomic() {
+            return guard;
+        }
+        let keep = Arc::clone(self);
+        let keep = py.detach(move || {
+            keep.lock_read_slow_raw();
+            keep
+        });
+        let ptr = Arc::as_ptr(&keep);
+        record_lock_held(ptr as usize, false);
+        DocReadGuard {
+            lock: ptr,
+            _keep_alive: Some(keep),
+            atomic: true,
+            _marker: PhantomData,
+        }
     }
 
     /// Acquire a write guard while holding the Python GIL.
-    /// Caller must ensure no overlapping guard on this same `DocLock` exists on
-    /// the current thread (same discipline as `Mutex::lock`).
+    ///
+    /// Returns `RuntimeError` if the current thread already holds a lock on
+    /// this document (for example, a mutation attempted from inside a
+    /// `Document._stream_c14n` callback). When another thread holds the lock,
+    /// releases the GIL while waiting so detached threads needing the GIL can
+    /// finish without deadlocking.
     #[inline(always)]
-    pub(crate) fn write_gil<'a>(&'a self, _py: Python<'a>) -> DocWriteGuard<'a, T> {
+    pub(crate) fn write_gil<'a>(
+        self: &'a Arc<Self>,
+        py: Python<'a>,
+    ) -> PyResult<DocWriteGuard<'a, T>>
+    where
+        T: Send + Sync,
+    {
         if self.detached_active.load(Ordering::Acquire) == 0 {
-            return DocWriteGuard {
-                lock: self,
+            return Ok(DocWriteGuard {
+                lock: &**self,
+                _keep_alive: None,
                 atomic: false,
-            };
+                _marker: PhantomData,
+            });
         }
-        self.lock_write_atomic()
+        if current_thread_holds_lock(self.addr()).is_some() {
+            return Err(PyRuntimeError::new_err(REENTRANT_WRITE_ERR));
+        }
+        if let Some(guard) = self.try_lock_write_atomic() {
+            return Ok(guard);
+        }
+        let keep = Arc::clone(self);
+        let keep = py.detach(move || {
+            keep.lock_write_slow_raw();
+            keep
+        });
+        let ptr = Arc::as_ptr(&keep);
+        record_lock_held(ptr as usize, true);
+        Ok(DocWriteGuard {
+            lock: ptr,
+            _keep_alive: Some(keep),
+            atomic: true,
+            _marker: PhantomData,
+        })
     }
 
     /// Prepare a `DetachedDoc` token *before* calling `py.detach(...)`.
@@ -457,10 +601,35 @@ impl<T> DocLock<T> {
         }
     }
 
-    /// Acquire a read guard using the atomic lock (internal; callers use
-    /// `read_gil` or `DetachedDoc::read`).
+    /// Non-blocking atomic read attempt (also handles same-thread re-entrant reads).
     #[inline]
-    fn lock_read_atomic(&self) -> DocReadGuard<'_, T> {
+    fn try_lock_read_atomic(&self) -> Option<DocReadGuard<'_, T>> {
+        // Re-entrant read on a thread already holding a read guard on this
+        // lock (e.g. a `_stream_c14n` callback reading the document): bypass
+        // `WRITER_WAITING` so a waiting writer on another thread cannot
+        // deadlock the callback.
+        if current_thread_holds_lock(self.addr()) == Some(false) {
+            loop {
+                let s = self.state.load(Ordering::Relaxed);
+                if s >= 0 && (s & READER_MASK) < READER_MASK {
+                    if self
+                        .state
+                        .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        record_lock_held(self.addr(), false);
+                        return Some(DocReadGuard {
+                            lock: self,
+                            _keep_alive: None,
+                            atomic: true,
+                            _marker: PhantomData,
+                        });
+                    }
+                    continue;
+                }
+                return None;
+            }
+        }
         let s = self.state.load(Ordering::Relaxed);
         if s >= 0
             && (s & WRITER_WAITING) == 0
@@ -470,17 +639,37 @@ impl<T> DocLock<T> {
                 .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
         {
-            return DocReadGuard {
+            record_lock_held(self.addr(), false);
+            return Some(DocReadGuard {
                 lock: self,
+                _keep_alive: None,
                 atomic: true,
-            };
+                _marker: PhantomData,
+            });
         }
-        self.lock_read_slow()
+        None
+    }
+
+    /// Acquire a read guard using the atomic lock (internal; callers use
+    /// `read_gil` or `DetachedDoc::read`).
+    #[inline]
+    fn lock_read_atomic(&self) -> DocReadGuard<'_, T> {
+        if let Some(guard) = self.try_lock_read_atomic() {
+            return guard;
+        }
+        self.lock_read_slow_raw();
+        record_lock_held(self.addr(), false);
+        DocReadGuard {
+            lock: self,
+            _keep_alive: None,
+            atomic: true,
+            _marker: PhantomData,
+        }
     }
 
     #[cold]
     #[inline(never)]
-    fn lock_read_slow(&self) -> DocReadGuard<'_, T> {
+    fn lock_read_slow_raw(&self) {
         loop {
             let s = self.state.load(Ordering::Relaxed);
             if s >= 0 && (s & WRITER_WAITING) == 0 && (s & READER_MASK) < READER_MASK {
@@ -489,10 +678,7 @@ impl<T> DocLock<T> {
                     .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
                 {
-                    return DocReadGuard {
-                        lock: self,
-                        atomic: true,
-                    };
+                    return;
                 }
                 continue;
             }
@@ -512,26 +698,44 @@ impl<T> DocLock<T> {
         }
     }
 
-    /// Acquire a write guard using the atomic lock (internal; callers use
-    /// `write_gil` or `DetachedDoc::write`).
     #[inline]
-    fn lock_write_atomic(&self) -> DocWriteGuard<'_, T> {
+    fn try_lock_write_atomic(&self) -> Option<DocWriteGuard<'_, T>> {
         if self
             .state
             .compare_exchange(0, WRITE_LOCKED, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
-            return DocWriteGuard {
+            record_lock_held(self.addr(), true);
+            return Some(DocWriteGuard {
                 lock: self,
+                _keep_alive: None,
                 atomic: true,
-            };
+                _marker: PhantomData,
+            });
         }
-        self.lock_write_slow()
+        None
+    }
+
+    /// Acquire a write guard using the atomic lock (internal; callers use
+    /// `write_gil` or `DetachedDoc::try_write`).
+    #[inline]
+    fn lock_write_atomic(&self) -> DocWriteGuard<'_, T> {
+        if let Some(guard) = self.try_lock_write_atomic() {
+            return guard;
+        }
+        self.lock_write_slow_raw();
+        record_lock_held(self.addr(), true);
+        DocWriteGuard {
+            lock: self,
+            _keep_alive: None,
+            atomic: true,
+            _marker: PhantomData,
+        }
     }
 
     #[cold]
     #[inline(never)]
-    fn lock_write_slow(&self) -> DocWriteGuard<'_, T> {
+    fn lock_write_slow_raw(&self) {
         loop {
             let s = self.state.load(Ordering::Relaxed);
             if s == 0 || s == WRITER_WAITING {
@@ -540,24 +744,30 @@ impl<T> DocLock<T> {
                     .compare_exchange_weak(s, WRITE_LOCKED, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
                 {
-                    return DocWriteGuard {
-                        lock: self,
-                        atomic: true,
-                    };
+                    return;
                 }
                 continue;
             }
-            if s > 0 && (s & WRITER_WAITING) == 0 {
-                let _ = self.state.compare_exchange_weak(
-                    s,
-                    s | WRITER_WAITING,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
+            if s > 0
+                && (s & WRITER_WAITING) == 0
+                && self
+                    .state
+                    .compare_exchange_weak(
+                        s,
+                        s | WRITER_WAITING,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_err()
+            {
+                // Retry until `WRITER_WAITING` is actually installed; sleeping
+                // with `WRITER_WAITING` clear would cause exiting readers to
+                // skip `wake_all()`.
+                continue;
             }
             let guard = self.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
             let s = self.state.load(Ordering::Acquire);
-            if s != 0 && s != WRITER_WAITING {
+            if s == WRITE_LOCKED || (s > 0 && (s & WRITER_WAITING) != 0) {
                 let _guard = self.wait_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
         }
@@ -700,29 +910,20 @@ pub(crate) fn parse_fast_element_path<'a>(path: &'a str) -> Option<FastElementPa
     };
 
     // Parse tag part: `*`, `{ns}local`, `{}local`, or bare `local` (no `/`, no `:`, no `*` in Clark).
+    // Reject empty `tag_part` (e.g. predicate-only `[@id]`, `./[@id]`, `.//[@id]`)
+    // and special navigation tokens (`.` / `..`) so ElementPath handles them.
     let (tag_wildcard, tag_ns, tag_local) = if tag_part == "*" {
         (true, None, "")
     } else if let Some(after_lbrace) = tag_part.strip_prefix('{') {
         let rb = after_lbrace.find('}')?;
         let ns = &after_lbrace[..rb];
         let local = &after_lbrace[rb + 1..];
-        if ns == "*"
-            || local.is_empty()
-            || local == "*"
-            || local.contains('/')
-            || local.contains(':')
-            || local.contains('*')
-        {
+        if ns == "*" || !is_valid_fast_local_name(local) {
             return None;
         }
         (false, if ns.is_empty() { None } else { Some(ns) }, local)
     } else {
-        if tag_part.contains('/')
-            || tag_part.contains(':')
-            || tag_part.contains('*')
-            || tag_part.contains('{')
-            || tag_part.contains('}')
-        {
+        if !is_valid_fast_local_name(tag_part) {
             return None;
         }
         (false, None, tag_part)
@@ -735,7 +936,13 @@ pub(crate) fn parse_fast_element_path<'a>(path: &'a str) -> Option<FastElementPa
             let p = pred.trim();
             let after_at = p.strip_prefix('@')?;
             if let Some(eq) = after_at.find('=') {
-                let akey = after_at[..eq].trim_end();
+                // Reject `!=` (and any non-equality operator ending before `=`)
+                // so ElementPath handles inequality predicates.
+                let before_eq = &after_at[..eq];
+                if before_eq.ends_with('!') {
+                    return None;
+                }
+                let akey = before_eq.trim_end();
                 let aval_raw = after_at[eq + 1..].trim_start();
                 let quote = *aval_raw.as_bytes().first()?;
                 if (quote != b'\'' && quote != b'"')
@@ -766,8 +973,28 @@ pub(crate) fn parse_fast_element_path<'a>(path: &'a str) -> Option<FastElementPa
     })
 }
 
+/// True when `local` is a non-empty local name suitable for the ElementPath fast
+/// path (ASCII NCName, or non-ASCII without ElementPath/operator syntax chars).
+#[inline]
+fn is_valid_fast_local_name(local: &str) -> bool {
+    if local.is_empty() {
+        return false;
+    }
+    match is_ascii_ncname(local) {
+        Some(valid) => valid,
+        None => !local.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'/' | b':' | b'*' | b'{' | b'}' | b'!' | b'=' | b'<' | b'>' | b'[' | b']'
+                )
+        }),
+    }
+}
+
 /// Split a fast-path attribute key (`attr`, `{}attr`, or `{ns}attr`) into
-/// `(namespace_uri, local_name)`, returning `None` for wildcards or prefixed keys.
+/// `(namespace_uri, local_name)`, returning `None` for wildcards, prefixed keys,
+/// or non-NCName tokens (such as `status!` from `!=` predicates).
 fn split_fast_attr_key(key: &str) -> Option<(Option<&str>, &str)> {
     if key.is_empty() || key.contains(char::is_whitespace) {
         return None;
@@ -776,22 +1003,12 @@ fn split_fast_attr_key(key: &str) -> Option<(Option<&str>, &str)> {
         let rb = after.find('}')?;
         let ns = &after[..rb];
         let local = &after[rb + 1..];
-        if ns == "*"
-            || local.is_empty()
-            || local.contains(':')
-            || local.contains('*')
-            || local.contains('/')
-        {
+        if ns == "*" || !is_valid_fast_local_name(local) {
             return None;
         }
         Some((if ns.is_empty() { None } else { Some(ns) }, local))
     } else {
-        if key.contains(':')
-            || key.contains('*')
-            || key.contains('/')
-            || key.contains('{')
-            || key.contains('}')
-        {
+        if !is_valid_fast_local_name(key) {
             return None;
         }
         Some((None, key))
@@ -844,5 +1061,72 @@ pub(crate) fn validate_key_borrowed(
                 Ok((None, value))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Predicate-only paths, dot navigation, and inequality (`!=`) predicates
+    /// must return `None` so ElementPath handles them.
+    #[test]
+    fn fast_element_path_rejects_empty_tags_and_inequality() {
+        for fallback_path in [
+            "",
+            "[@id]",
+            "[@id='1']",
+            "./[@id]",
+            ".//[@id]",
+            "./.",
+            "./..",
+            "item[@status!='disabled']",
+            ".//item[@status!='disabled']",
+            "{urn:x}item[@status!=\"disabled\"]",
+            "item[@a='1' and @b='2']",
+        ] {
+            assert!(
+                parse_fast_element_path(fallback_path).is_none(),
+                "expected fallback (None) for {fallback_path:?}"
+            );
+        }
+
+        let parsed = parse_fast_element_path(".//item[@status='active']").expect("fast path");
+        assert!(parsed.descendants);
+        assert!(!parsed.tag_wildcard);
+        assert_eq!(parsed.tag_ns, None);
+        assert_eq!(parsed.tag_local, "item");
+        assert_eq!(parsed.attr, Some((None, "status", Some("active"))));
+    }
+
+    /// Stress multi-reader + writer contention on `DocLock`'s atomic path to
+    /// verify `lock_write_slow_raw` never loses a wakeup when the `WRITER_WAITING`
+    /// CAS races with concurrent readers.
+    #[test]
+    fn doc_lock_multi_reader_writer_never_loses_wakeup() {
+        let lock = Arc::new(DocLock::new(0usize));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let l = Arc::clone(&lock);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..2_000 {
+                    let g = l.lock_read_atomic();
+                    let _ = *g;
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let l = Arc::clone(&lock);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..500 {
+                    let mut g = l.lock_write_atomic();
+                    *g += 1;
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread finished without deadlock");
+        }
+        assert_eq!(*lock.lock_read_atomic(), 1_000);
     }
 }

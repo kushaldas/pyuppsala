@@ -2481,3 +2481,135 @@ class TestFetchMany:
         msg = str(err)
         assert str(p) in msg
         assert "odd number of bytes" in msg
+
+
+class TestStreamC14nLockingAndErrors:
+    """Regression tests for `Document._stream_c14n` locking, re-entrancy, and error mapping."""
+
+    def test_reentrant_callback_mutation_raises_instead_of_deadlocking(self):
+        """Mutating a Document from inside its own `_stream_c14n` callback must
+        raise RuntimeError instead of self-deadlocking on the held read guard."""
+        doc = pyuppsala.parse("<root><a>1</a><b>2</b><!-- c --></root>")
+
+        def mutate_via_create(_chunk):
+            doc.create_element("x")
+
+        with pytest.raises(RuntimeError, match="Cannot mutate Document"):
+            doc._stream_c14n(mutate_via_create)
+
+        def mutate_via_prepend(_chunk):
+            doc._prepend_fragment_xml("<x/>")
+
+        with pytest.raises(RuntimeError, match="Cannot mutate Document"):
+            doc._stream_c14n(mutate_via_prepend)
+
+        def mutate_via_postprocess(_chunk):
+            doc.postprocess_parse_options(True, False, False)
+
+        with pytest.raises(RuntimeError, match="Cannot mutate Document"):
+            doc._stream_c14n(mutate_via_postprocess)
+
+        # Document must remain intact and usable after rejected callbacks.
+        chunks = []
+        doc._stream_c14n(chunks.append)
+        assert b"".join(chunks) == b"<root><a>1</a><b>2</b></root>"
+
+    def test_reentrant_callback_read_succeeds_even_with_waiting_writer(self):
+        """Reading the Document from inside its own `_stream_c14n` callback
+        must succeed without deadlocking even while another thread waits to write."""
+        import threading
+
+        xml = "<root>" + "".join(f"<item id='i{i}'>v{i}</item>" for i in range(400)) + "</root>"
+        doc = pyuppsala.parse(xml)
+        in_callback = threading.Event()
+        writer_started = threading.Event()
+        writer_done = threading.Event()
+        errors = []
+
+        def writer():
+            in_callback.wait(timeout=5.0)
+            writer_started.set()
+            try:
+                doc.create_element("added")
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                writer_done.set()
+
+        t = threading.Thread(target=writer)
+        t.start()
+        try:
+            chunks = []
+
+            def cb(chunk):
+                chunks.append(chunk)
+                if len(chunks) == 1:
+                    in_callback.set()
+                    writer_started.wait(timeout=5.0)
+                    # Give the writer thread a moment to contend on the lock
+                    # and set WRITER_WAITING; re-entrant reads on this thread
+                    # must still succeed.
+                    import time
+
+                    time.sleep(0.01)
+                    assert doc.document_element.tag.local_name == "root"
+
+            doc._stream_c14n(cb)
+        finally:
+            t.join(timeout=5.0)
+
+        assert not t.is_alive(), "writer thread deadlocked with _stream_c14n"
+        assert writer_done.is_set()
+        assert not errors, f"unexpected writer errors: {errors!r}"
+        assert b"".join(chunks).startswith(b"<root>")
+
+    def test_concurrent_stream_c14n_readers_and_writers_no_deadlock_or_lost_wakeup(self):
+        """Concurrent `_stream_c14n` streamers (holding detached read guards and
+        re-acquiring the GIL for callbacks) racing with GIL-holding writers must
+        never deadlock or lose condvar wakeups."""
+        import threading
+
+        xml = "<root>" + "".join(f"<n id='x{i}'>hello</n>" for i in range(200)) + "</root>"
+        doc = pyuppsala.parse(xml)
+        errors = []
+
+        def streamer():
+            try:
+                for _ in range(15):
+                    total = 0
+
+                    def sink(chunk):
+                        nonlocal total
+                        total += len(chunk)
+
+                    doc._stream_c14n(sink)
+                    assert total > 0
+            except BaseException as exc:
+                errors.append(exc)
+
+        def writer():
+            try:
+                for _ in range(30):
+                    doc.create_element("tmp")
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=streamer) for _ in range(3)] + [
+            threading.Thread(target=writer) for _ in range(2)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+            assert not t.is_alive(), "thread deadlocked under concurrent stream_c14n + writes"
+        assert not errors, f"unexpected concurrent errors: {errors!r}"
+
+    def test_stream_c14n_error_mapping(self):
+        """`_stream_c14n` maps Uppsala `C14nStreamError` variants to typed Python exceptions."""
+        rel_doc = pyuppsala.parse('<root xmlns="relative/uri"/>')
+        with pytest.raises(pyuppsala.XmlNamespaceError):
+            rel_doc._stream_c14n(lambda _c: None)
+
+        dtd_doc = pyuppsala.parse("<!DOCTYPE root><root/>")
+        with pytest.raises(ValueError, match="DOCTYPE"):
+            dtd_doc._stream_c14n(lambda _c: None)

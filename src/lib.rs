@@ -122,15 +122,15 @@ fn lock_src_read_dst_write_gil<'a>(
     py: Python<'a>,
     src: &'a SharedDoc,
     dst: &'a SharedDoc,
-) -> (DocReadGuard<'a, OwnedDoc>, DocWriteGuard<'a, OwnedDoc>) {
+) -> PyResult<(DocReadGuard<'a, OwnedDoc>, DocWriteGuard<'a, OwnedDoc>)> {
     if Arc::as_ptr(dst) < Arc::as_ptr(src) {
-        let d = dst.write_gil(py);
+        let d = dst.write_gil(py)?;
         let s = src.read_gil(py);
-        (s, d)
+        Ok((s, d))
     } else {
         let s = src.read_gil(py);
-        let d = dst.write_gil(py);
-        (s, d)
+        let d = dst.write_gil(py)?;
+        Ok((s, d))
     }
 }
 
@@ -880,7 +880,7 @@ impl Node {
         namespace_uri: Option<&str>,
         prefix: Option<&str>,
     ) -> PyResult<Option<String>> {
-        let mut guard = self.doc.write_gil(py);
+        let mut guard = self.doc.write_gil(py)?;
         guard.with_doc_mut(|_input, doc| match doc.element_mut(self.id) {
             Some(el) => {
                 validate_ncname(name, "attribute")?;
@@ -908,7 +908,7 @@ impl Node {
         name: &str,
         namespace_uri: Option<&str>,
     ) -> PyResult<Option<String>> {
-        let mut guard = self.doc.write_gil(py);
+        let mut guard = self.doc.write_gil(py)?;
         guard.with_doc_mut(|_input, doc| match doc.element_mut(self.id) {
             Some(el) => {
                 let pos = el.attributes.iter().position(|a| {
@@ -1093,7 +1093,7 @@ impl Node {
 
     /// Set the content of a Text, CDATA, or Comment node in place.
     fn set_text(&self, py: Python<'_>, content: &str) -> PyResult<()> {
-        let mut guard = self.doc.write_gil(py);
+        let mut guard = self.doc.write_gil(py)?;
         guard.with_doc_mut(|_input, doc| match doc.node_kind_mut(self.id) {
             Some(NodeKind::Text(t)) => {
                 check_xml_string_compatible(content)?;
@@ -1143,7 +1143,7 @@ impl Node {
     /// Set the XML-compatible data of a ProcessingInstruction node.
     #[pyo3(signature = (data=None))]
     fn set_pi_data(&self, py: Python<'_>, data: Option<&str>) -> PyResult<()> {
-        let mut guard = self.doc.write_gil(py);
+        let mut guard = self.doc.write_gil(py)?;
         guard.with_doc_mut(|_input, doc| match doc.node_kind_mut(self.id) {
             Some(NodeKind::ProcessingInstruction(pi)) => {
                 if let Some(data) = data {
@@ -1167,7 +1167,7 @@ impl Node {
         namespace_uri: Option<&str>,
         prefix: Option<&str>,
     ) -> PyResult<()> {
-        let mut guard = self.doc.write_gil(py);
+        let mut guard = self.doc.write_gil(py)?;
         guard.with_doc_mut(|_input, doc| match doc.element_mut(self.id) {
             Some(el) => {
                 validate_ncname(local_name, "element")?;
@@ -1935,7 +1935,7 @@ impl ElementBase {
     fn clear(&self, py: Python<'_>, keep_tail: bool) -> PyResult<()> {
         let doc = self.shared_doc();
         let id = NodeId::new(self.node_id.get());
-        let mut guard = doc.write_gil(py);
+        let mut guard = doc.write_gil(py)?;
         guard.with_doc_mut(|_input, doc| clear_element_contents(doc, id, keep_tail));
         Ok(())
     }
@@ -2519,7 +2519,7 @@ impl ElementBase {
 
         // Same-document move.
         if dst_holder.as_ptr() == src_holder.as_ptr() {
-            let mut guard = dst_holder.get().shared.write_gil(py);
+            let mut guard = dst_holder.get().shared.write_gil(py)?;
             guard.with_doc_mut(|_input, doc| {
                 let mut tail = Vec::new();
                 let mut sib = doc.next_sibling(src_id);
@@ -2556,7 +2556,7 @@ impl ElementBase {
 
         let (new_id, had_parent, src_tail_ids) = {
             let (src_guard, mut dst_guard) =
-                lock_src_read_dst_write_gil(py, &src_shared, &dst_shared);
+                lock_src_read_dst_write_gil(py, &src_shared, &dst_shared)?;
             let sdoc = src_guard.doc();
             let had_parent = sdoc.parent(src_id).is_some();
             let mut tail_ids = Vec::new();
@@ -2634,7 +2634,7 @@ impl ElementBase {
                         && pyo3::ffi::Py_REFCNT(src_holder.get().doc.as_ptr()) == 1
                 };
             if !holder_dying {
-                let mut src_guard = src_shared.write_gil(py);
+                let mut src_guard = src_shared.write_gil(py)?;
                 src_guard.with_doc_mut(|_input, sdoc| {
                     for tid in src_tail_ids {
                         sdoc.detach(tid);
@@ -4639,7 +4639,9 @@ impl IterParseState {
         let Some(parent) = self.stack.last().copied() else {
             return Ok(());
         };
-        let mut guard = detached.write();
+        let mut guard = detached
+            .try_write()
+            .map_err(|e| IterStepError::Runtime(e.to_string()))?;
         let merge_text = !cdata || self.strip_cdata;
         guard.with_doc_mut(|_input, doc| {
             if merge_text {
@@ -4664,7 +4666,9 @@ impl IterParseState {
         detached: &DetachedDoc<OwnedDoc>,
         text: &str,
     ) -> IterStepResult<NodeId> {
-        let mut guard = detached.write();
+        let mut guard = detached
+            .try_write()
+            .map_err(|e| IterStepError::Runtime(e.to_string()))?;
         let parent = self.stack.last().copied();
         Ok(guard.with_doc_mut(|_input, doc| {
             let id = doc.create_comment(Cow::Owned(text.to_string()));
@@ -4679,7 +4683,9 @@ impl IterParseState {
         detached: &DetachedDoc<OwnedDoc>,
         pi: uppsala::ProcessingInstruction<'static>,
     ) -> IterStepResult<NodeId> {
-        let mut guard = detached.write();
+        let mut guard = detached
+            .try_write()
+            .map_err(|e| IterStepError::Runtime(e.to_string()))?;
         let parent = self.stack.last().copied();
         Ok(guard.with_doc_mut(|_input, doc| {
             let id = doc.create_processing_instruction(pi.target, pi.data);
@@ -4696,7 +4702,9 @@ impl IterParseState {
         attributes: Vec<uppsala::Attribute<'static>>,
         namespace_declarations: Vec<(Cow<'static, str>, Cow<'static, str>)>,
     ) -> IterStepResult<NodeId> {
-        let mut guard = detached.write();
+        let mut guard = detached
+            .try_write()
+            .map_err(|e| IterStepError::Runtime(e.to_string()))?;
         let parent = self.stack.last().copied();
         Ok(guard.with_doc_mut(|_input, doc| {
             let id = doc.create_element(name);
@@ -5051,7 +5059,7 @@ impl Document {
         let replacement =
             py.detach(|| OwnedDoc::try_parse_backing(backing, |s| UParser::new().parse(s)));
         let replacement = replacement.map_err(|(error, _input)| xml_error_to_pyerr(error))?;
-        let mut guard = self.inner.write_gil(py);
+        let mut guard = self.inner.write_gil(py)?;
         if guard.doc().doctype.is_some() && replacement.doc().doctype.is_none() {
             return Err(PyValueError::new_err(
                 "replacement XML omitted the document DOCTYPE; serialize with include_doctype=True",
@@ -5266,7 +5274,7 @@ impl Document {
             .doc()
             .document_element()
             .ok_or_else(|| PyValueError::new_err("fragment has no element"))?;
-        let mut guard = self.inner.write_gil(py);
+        let mut guard = self.inner.write_gil(py)?;
         guard.with_doc_mut(|_input, doc| {
             let root = doc
                 .document_element()
@@ -5317,11 +5325,13 @@ impl Document {
         }
         let detached = DocLock::enter_detached(&self.inner, py);
         py.detach(move || {
-            let mut guard = detached.write();
+            let mut guard = detached.try_write()?;
             guard.with_doc_mut(|_input, doc| {
                 postprocess_parse_options_detached(doc, remove_comments, remove_pis, strip_cdata)
             });
-        });
+            Ok::<_, &'static str>(())
+        })
+        .map_err(PyRuntimeError::new_err)?;
         Ok(())
     }
 
@@ -5373,7 +5383,7 @@ impl Document {
     ) -> PyResult<Node> {
         validate_ncname(local_name, "element")?;
         let prefix = validate_qname_parts(namespace_uri, prefix)?;
-        let mut guard = self.inner.write_gil(py);
+        let mut guard = self.inner.write_gil(py)?;
         let qname = match (namespace_uri, prefix) {
             (Some(ns), Some(p)) => {
                 UQName::full(p.to_string(), ns.to_string(), local_name.to_string())
@@ -5391,7 +5401,7 @@ impl Document {
     /// Create a new text node from XML-compatible text (not yet attached to the tree).
     fn create_text(&self, py: Python<'_>, text: &str) -> PyResult<Node> {
         check_xml_string_compatible(text)?;
-        let mut guard = self.inner.write_gil(py);
+        let mut guard = self.inner.write_gil(py)?;
         let nid = guard.with_doc_mut(|_input, doc| doc.create_text(text.to_string()));
         Ok(Node {
             doc: Arc::clone(&self.inner),
@@ -5402,7 +5412,7 @@ impl Document {
     /// Create a new comment node from XML-compatible text (not yet attached to the tree).
     fn create_comment(&self, py: Python<'_>, text: &str) -> PyResult<Node> {
         check_xml_string_compatible(text)?;
-        let mut guard = self.inner.write_gil(py);
+        let mut guard = self.inner.write_gil(py)?;
         let nid = guard.with_doc_mut(|_input, doc| doc.create_comment(text.to_string()));
         Ok(Node {
             doc: Arc::clone(&self.inner),
@@ -5413,7 +5423,7 @@ impl Document {
     /// Create a new CDATA section node from XML-compatible text (not yet attached to the tree).
     fn create_cdata(&self, py: Python<'_>, text: &str) -> PyResult<Node> {
         check_xml_string_compatible(text)?;
-        let mut guard = self.inner.write_gil(py);
+        let mut guard = self.inner.write_gil(py)?;
         let nid = guard.with_doc_mut(|_input, doc| doc.create_cdata(text.to_string()));
         Ok(Node {
             doc: Arc::clone(&self.inner),
@@ -5433,7 +5443,7 @@ impl Document {
         if let Some(data) = data {
             check_xml_string_compatible(data)?;
         }
-        let mut guard = self.inner.write_gil(py);
+        let mut guard = self.inner.write_gil(py)?;
         let nid = guard.with_doc_mut(|_input, doc| {
             doc.create_processing_instruction(
                 target.to_string(),
@@ -5453,7 +5463,7 @@ impl Document {
     fn append_child(&self, py: Python<'_>, parent: &Node, child: &Node) -> PyResult<()> {
         ensure_node_in_document(&self.inner, parent, "parent")?;
         ensure_node_in_document(&self.inner, child, "child")?;
-        let mut guard = self.inner.write_gil(py);
+        let mut guard = self.inner.write_gil(py)?;
         guard.with_doc_mut(|_input, doc| doc.append_child(parent.id, child.id));
         Ok(())
     }
@@ -5467,7 +5477,7 @@ impl Document {
                 "import_subtree requires a node from a different Document",
             ));
         }
-        let (src_guard, mut dst_guard) = lock_src_read_dst_write_gil(py, &source.doc, &self.inner);
+        let (src_guard, mut dst_guard) = lock_src_read_dst_write_gil(py, &source.doc, &self.inner)?;
         let new_id = dst_guard
             .with_doc_mut(|_input, doc| {
                 doc.import_subtree_with_ns(src_guard.doc(), source.id, inherit_ns, None)
@@ -5491,7 +5501,7 @@ impl Document {
         uri: &str,
     ) -> PyResult<()> {
         ensure_node_in_document(&self.inner, node, "node")?;
-        let mut guard = self.inner.write_gil(py);
+        let mut guard = self.inner.write_gil(py)?;
         guard.with_doc_mut(|_input, doc| match doc.element_mut(node.id) {
             Some(el) => {
                 let prefix = validate_prefix(prefix)?;
@@ -5525,7 +5535,7 @@ impl Document {
         ensure_node_in_document(&self.inner, parent, "parent")?;
         ensure_node_in_document(&self.inner, new_child, "new_child")?;
         ensure_node_in_document(&self.inner, reference, "reference")?;
-        let mut guard = self.inner.write_gil(py);
+        let mut guard = self.inner.write_gil(py)?;
         guard.with_doc_mut(|_input, doc| doc.insert_before(parent.id, new_child.id, reference.id));
         Ok(())
     }
@@ -5541,7 +5551,7 @@ impl Document {
         ensure_node_in_document(&self.inner, parent, "parent")?;
         ensure_node_in_document(&self.inner, new_child, "new_child")?;
         ensure_node_in_document(&self.inner, reference, "reference")?;
-        let mut guard = self.inner.write_gil(py);
+        let mut guard = self.inner.write_gil(py)?;
         guard.with_doc_mut(|_input, doc| doc.insert_after(parent.id, new_child.id, reference.id));
         Ok(())
     }
@@ -5550,7 +5560,7 @@ impl Document {
     fn remove_child(&self, py: Python<'_>, parent: &Node, child: &Node) -> PyResult<()> {
         ensure_node_in_document(&self.inner, parent, "parent")?;
         ensure_node_in_document(&self.inner, child, "child")?;
-        let mut guard = self.inner.write_gil(py);
+        let mut guard = self.inner.write_gil(py)?;
         guard.with_doc_mut(|_input, doc| doc.remove_child(parent.id, child.id));
         Ok(())
     }
@@ -5566,7 +5576,7 @@ impl Document {
         ensure_node_in_document(&self.inner, parent, "parent")?;
         ensure_node_in_document(&self.inner, new_child, "new_child")?;
         ensure_node_in_document(&self.inner, old_child, "old_child")?;
-        let mut guard = self.inner.write_gil(py);
+        let mut guard = self.inner.write_gil(py)?;
         guard.with_doc_mut(|_input, doc| doc.replace_child(parent.id, new_child.id, old_child.id));
         Ok(())
     }
@@ -5574,7 +5584,7 @@ impl Document {
     /// Detach a node from its parent, removing it from the tree.
     fn detach(&self, py: Python<'_>, node: &Node) -> PyResult<()> {
         ensure_node_in_document(&self.inner, node, "node")?;
-        let mut guard = self.inner.write_gil(py);
+        let mut guard = self.inner.write_gil(py)?;
         guard.with_doc_mut(|_input, doc| doc.detach(node.id));
         Ok(())
     }
@@ -5627,7 +5637,7 @@ impl Document {
 
     /// Prepare the document for XPath evaluation (builds internal indices).
     fn prepare_xpath(&self, py: Python<'_>) -> PyResult<()> {
-        let mut guard = self.inner.write_gil(py);
+        let mut guard = self.inner.write_gil(py)?;
         guard.prepare_xpath();
         Ok(())
     }
@@ -5745,7 +5755,7 @@ impl XPathEvaluator {
         expr: &str,
     ) -> PyResult<Py<PyAny>> {
         let shared = Arc::clone(&holder.get().shared);
-        let mut guard = shared.write_gil(py);
+        let mut guard = shared.write_gil(py)?;
         guard.prepare_xpath();
         let result = self
             .inner
@@ -6442,12 +6452,18 @@ impl Xslt {
         let params = xslt_parameters(parameters, string_parameters)?;
         let detached = DocLock::enter_detached(&document.inner, py);
         let sheet = &self.inner;
-        py.detach(move || {
-            let mut guard = detached.write();
+        let res = py.detach(move || {
+            let mut guard = detached.try_write().map_err(Err)?;
             guard.prepare_xpath();
-            sheet.transform_with_params(guard.doc(), &params)
-        })
-        .map_err(xml_error_to_pyerr)
+            sheet
+                .transform_with_params(guard.doc(), &params)
+                .map_err(Ok)
+        });
+        match res {
+            Ok(out) => Ok(out),
+            Err(Ok(xml_err)) => Err(xml_error_to_pyerr(xml_err)),
+            Err(Err(msg)) => Err(PyRuntimeError::new_err(msg)),
+        }
     }
 }
 

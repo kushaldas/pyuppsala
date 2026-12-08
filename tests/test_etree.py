@@ -2267,3 +2267,85 @@ def test_document_bytes_serializer_and_fragment_prepend():
     assert root[0].tag == "{urn:ds}Signature"
     with pytest.raises(Exception):
         native._prepend_fragment_xml('<not-xml')
+
+
+def test_elementpath_predicate_only_paths_fallback():
+    """Predicate-only paths (`[@id]`, `./[@id]`, `.//[@id]`) and dot steps must
+    delegate to ElementPath instead of treating an empty tag as a local name."""
+    xml = '<root id="r"><child id="c1">one</child><child>two</child></root>'
+    root = P.fromstring(xml)
+
+    # Context-element predicate-only queries (`[@id]`, `[@id='r']`, `./[@id]`)
+    # must match the context element via ElementPath; verify parity with lxml.
+    if HAS_LXML:
+        lroot = L.fromstring(xml)
+        for path in ("[@id]", "[@id='r']", "[@id='missing']", "./[@id]"):
+            p_find = root.find(path)
+            l_find = lroot.find(path)
+            assert (p_find.tag if p_find is not None else None) == (
+                l_find.tag if l_find is not None else None
+            ), f"find({path!r}) mismatch"
+            assert [e.tag for e in root.findall(path)] == [
+                e.tag for e in lroot.findall(path)
+            ], f"findall({path!r}) mismatch"
+            assert root.findtext(path) == lroot.findtext(path), f"findtext({path!r}) mismatch"
+        with pytest.raises(SyntaxError):
+            lroot.find(".//[@id]")
+
+    # Explicit checks: `root.find("[@id]")` matches the context element via
+    # ElementPath, not an empty-named child; `.//[@id]` raises SyntaxError.
+    assert root.find("[@id]") is root
+    assert root.find("[@id='r']") is root
+    assert root.find("[@id='other']") is None
+    assert root.findall("[@id]") == [root]
+    assert root.find("./[@id]") is root
+    with pytest.raises(SyntaxError):
+        root.find(".//[@id]")
+    assert root.find("child/..") is root
+    assert root[0].find("./.") is root[0]
+
+
+def test_elementpath_inequality_predicates_fallback():
+    """Inequality predicates (`!=`) must delegate to ElementPath rather than
+    searching for a literal attribute name ending with `!`."""
+    import xml.etree.ElementTree as stdlib_et
+
+    xml = (
+        '<root xmlns:ns="urn:ns">'
+        '<item status="active">a</item>'
+        '<item status="disabled">b</item>'
+        '<item status="pending">c</item>'
+        '<ns:item status="disabled">d</ns:item>'
+        '<ns:item status="active">e</ns:item>'
+        "</root>"
+    )
+    root = P.fromstring(xml)
+    sroot = stdlib_et.fromstring(xml)
+
+    assert root.find("item[@status!='disabled']").text == "a"
+    assert [e.text for e in root.findall("item[@status!='disabled']")] == ["a", "c"]
+    assert root.findtext("item[@status!='disabled']") == "a"
+    assert [e.text for e in root.findall(".//item[@status!='disabled']")] == ["a", "c"]
+    assert [e.text for e in root.findall('{urn:ns}item[@status!="disabled"]')] == ["e"]
+    assert root.find("item[@status!='active']").text == "b"
+
+    for path in (
+        "item[@status!='disabled']",
+        ".//item[@status!='disabled']",
+        '{urn:ns}item[@status!="disabled"]',
+    ):
+        assert [e.text for e in root.findall(path)] == [
+            e.text for e in sroot.findall(path)
+        ], f"findall({path!r}) mismatch vs stdlib ElementTree"
+
+
+def test_iter_mid_iteration_compact_mutation():
+    """Mutating a CompactTree document mid-iteration inside `Element.iter()`
+    must rebuild the DFS stack and still visit all remaining elements."""
+    root = P.fromstring("<root><a>1</a><b>2</b><c>3</c></root>")
+    visited = []
+    for el in root.iter():
+        visited.append(el.tag)
+        if el.tag == "a":
+            el.text = None
+    assert visited == ["root", "a", "b", "c"]
