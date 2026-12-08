@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Iterator, Optional, Union
+from typing import Callable, Iterator, Optional, Union
 
 # Exceptions
 
@@ -280,11 +280,11 @@ class NodeIterator:
     def __next__(self) -> Node: ...
 
 class _ElementBase:
-    """Native, subclassable base for ``pyuppsala.etree._Element``.
+    """Native, frozen, freelist-pooled implementation of ``pyuppsala.etree._Element``.
 
-    Owns the ``(_holder, _node, _id)`` state and the hot element methods that
-    have been ported to Rust. Internal: the etree layer subclasses this; it is
-    not part of the public native API.
+    Owns the ``(_holder, _node, _id)`` state and hot element methods in Rust,
+    dispatching cold methods through registered Python helpers. Internal: use
+    ``pyuppsala.etree._Element`` rather than referencing this directly.
     """
 
     def __init__(self, holder: object, node: Node, node_id: int) -> None: ...
@@ -478,6 +478,50 @@ class Document:
     ) -> bytes:
         """Serialize like ``to_xml_with_options`` but return UTF-8 ``bytes``
         (one copy out of the native buffer; used by sibling extensions)."""
+        ...
+    def _raw_source_bytes(self) -> Optional[Union[bytes, str]]:
+        """Return the original retained UTF-8 ``bytes`` or ``str`` backing this
+        document without serializing when unmutated, or ``None`` otherwise.
+
+        Internal hook for sibling extensions (such as pybergshamra).
+        """
+        ...
+    def _inspect_enveloped_signature(
+        self, id_attrs: list[str]
+    ) -> Optional[tuple[int, int, list[str], list[tuple[str, str]], bool, str]]:
+        """Inspect a direct-child ``<ds:Signature>`` on the document element
+        without serializing the whole tree.
+
+        Internal hook for sibling extensions (such as pybergshamra).
+        """
+        ...
+    def _stream_c14n(
+        self,
+        sink_callback: Callable[[bytes], object],
+        *,
+        exclusive: bool = True,
+        with_comments: bool = False,
+        include_top_level_misc: bool = False,
+        inclusive_prefixes: Optional[list[str]] = None,
+        skip_node_index: Optional[int] = None,
+        id_attrs: Optional[list[str]] = None,
+        initial_ids: Optional[list[str]] = None,
+        expected_root_id: Optional[str] = None,
+    ) -> tuple[list[tuple[str, str]], bool, bool, Optional[str]]:
+        """Stream Canonical XML 1.0 chunks directly from the live document arena
+        to ``sink_callback(bytes_chunk)``.
+
+        Internal hook for sibling extensions (such as pybergshamra). Raises
+        ``XmlNamespaceError`` on relative namespace URIs and ``ValueError`` on
+        documents carrying a DOCTYPE/DTD.
+        """
+        ...
+    def _prepend_fragment_xml(self, xml: str) -> None:
+        """Parse a single-element XML fragment and prepend it as the first child
+        of the document element without disturbing existing element proxies.
+
+        Internal hook for sibling extensions (such as pybergshamra).
+        """
         ...
     def set_namespace_declaration(
         self, node: Node, prefix: Optional[str], uri: str

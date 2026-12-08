@@ -1,14 +1,24 @@
+mod fast;
+
+use fast::{
+    extract_str_backing, is_ascii_ncname, is_ascii_xml_compatible, parse_fast_element_path,
+    pystr_as_str, validate_key_borrowed, DetachedDoc, DocLock, DocReadGuard, DocWriteGuard,
+    InputBacking, RawBytesInput,
+};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyAttributeError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyAttributeError, PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyString};
+use pyo3::types::{PyBytes, PyDict, PyList, PySlice, PyString, PyTuple};
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use uppsala::dom::{Attribute as UAttribute, NodeId, NodeKind, QName as UQName, XmlWriteOptions};
+use uppsala::dom::{
+    Attribute as UAttribute, NodeId, NodeKind, NodeKindTag, QName as UQName, XmlWriteOptions,
+    COMPACT_NS_NONE,
+};
 use uppsala::parser::Parser as UParser;
 use uppsala::parser::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_ENTITY_DEPTH, DEFAULT_MAX_ENTITY_EXPANSION};
 use uppsala::pull::{PullEvent as UPullEvent, PullParser as UPullParser};
@@ -22,49 +32,125 @@ type NativeDoc<'a> = UDocument<'a>;
 self_cell::self_cell!(
     /// Self-referential zero-copy storage for a document borrowing its input.
     struct DocCell {
-        owner: String,
+        owner: InputBacking,
         #[covariant]
         dependent: NativeDoc,
     }
 );
 
 /// An Uppsala document that owns the input backing its borrowed DOM strings.
+/// Wraps `DocCell` in `Arc` for O(1) Copy-on-Write standalone `deepcopy`.
 struct OwnedDoc {
-    cell: DocCell,
+    cell: Arc<DocCell>,
+    mut_gen: u64,
 }
 
 impl OwnedDoc {
-    fn try_parse<E>(
-        input: String,
+    fn try_parse_backing<E>(
+        input: InputBacking,
         parse: impl for<'a> FnOnce(&'a str) -> Result<NativeDoc<'a>, E>,
-    ) -> Result<Self, (E, String)> {
+    ) -> Result<Self, (E, InputBacking)> {
         match DocCell::try_new_or_recover(input, |owner| parse(owner.as_str())) {
-            Ok(cell) => Ok(Self { cell }),
+            Ok(cell) => Ok(Self {
+                cell: Arc::new(cell),
+                mut_gen: 0,
+            }),
             Err((owner, error)) => Err((error, owner)),
         }
     }
 
+    fn try_parse<E>(
+        input: String,
+        parse: impl for<'a> FnOnce(&'a str) -> Result<NativeDoc<'a>, E>,
+    ) -> Result<Self, (E, InputBacking)> {
+        Self::try_parse_backing(InputBacking::Owned(input), parse)
+    }
+
     fn from_owned(doc: NativeDoc<'static>) -> Self {
         Self {
-            cell: DocCell::new(String::new(), |_owner| doc),
+            cell: Arc::new(DocCell::new(InputBacking::Owned(String::new()), |_owner| {
+                doc
+            })),
+            mut_gen: 0,
         }
     }
 
+    #[inline(always)]
     fn input(&self) -> &str {
         self.cell.borrow_owner().as_str()
     }
 
+    #[inline(always)]
     fn doc(&self) -> &NativeDoc<'_> {
         self.cell.borrow_dependent()
     }
 
+    #[inline(always)]
+    fn ensure_unique(&mut self) -> &mut DocCell {
+        if Arc::strong_count(&self.cell) > 1 {
+            self.materialize_cow();
+        }
+        Arc::get_mut(&mut self.cell).expect("OwnedDoc unique after COW")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_cow(&mut self) {
+        let cloned = self.cell.borrow_dependent().clone_as_static();
+        self.cell = Arc::new(DocCell::new(InputBacking::Owned(String::new()), |_| cloned));
+    }
+
+    #[inline(always)]
     fn with_doc_mut<R>(&mut self, f: impl for<'a> FnOnce(&'a str, &mut NativeDoc<'a>) -> R) -> R {
-        self.cell
+        self.mut_gen = self.mut_gen.wrapping_add(1);
+        self.ensure_unique()
             .with_dependent_mut(|owner, doc| f(owner.as_str(), doc))
+    }
+
+    #[inline(always)]
+    fn prepare_xpath(&mut self) {
+        self.ensure_unique()
+            .with_dependent_mut(|_owner, doc| doc.prepare_xpath());
     }
 }
 
-type SharedDoc = Arc<Mutex<OwnedDoc>>;
+type SharedDoc = Arc<DocLock<OwnedDoc>>;
+
+/// Lock two distinct documents in global `Arc` address order (read + write) under GIL.
+#[inline]
+fn lock_src_read_dst_write_gil<'a>(
+    py: Python<'a>,
+    src: &'a SharedDoc,
+    dst: &'a SharedDoc,
+) -> (DocReadGuard<'a, OwnedDoc>, DocWriteGuard<'a, OwnedDoc>) {
+    if Arc::as_ptr(dst) < Arc::as_ptr(src) {
+        let d = dst.write_gil(py);
+        let s = src.read_gil(py);
+        (s, d)
+    } else {
+        let s = src.read_gil(py);
+        let d = dst.write_gil(py);
+        (s, d)
+    }
+}
+
+/// Lock two distinct documents in global `Arc` address order (read + read) under GIL.
+#[inline]
+fn lock_two_read_gil<'a>(
+    py: Python<'a>,
+    a: &'a SharedDoc,
+    b: &'a SharedDoc,
+) -> (DocReadGuard<'a, OwnedDoc>, DocReadGuard<'a, OwnedDoc>) {
+    if Arc::as_ptr(b) < Arc::as_ptr(a) {
+        let gb = b.read_gil(py);
+        let ga = a.read_gil(py);
+        (ga, gb)
+    } else {
+        let ga = a.read_gil(py);
+        let gb = b.read_gil(py);
+        (ga, gb)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Custom Python exceptions
@@ -252,13 +338,6 @@ fn split_etree_key_py(key: &Bound<'_, PyAny>) -> PyResult<(Option<String>, Strin
         "Invalid etree key {}",
         key_repr
     )))
-}
-
-fn clark_from_uqname(name: &UQName<'_>) -> String {
-    match name.namespace_uri.as_deref() {
-        Some(ns) if !ns.is_empty() => format!("{{{}}}{}", ns, name.local_name),
-        _ => name.local_name.to_string(),
-    }
 }
 
 fn validate_prefix(prefix: Option<&str>) -> PyResult<Option<&str>> {
@@ -674,115 +753,81 @@ impl Node {
     /// The kind of this node as a string: "document", "element", "text",
     /// "comment", "processing_instruction", "cdata", or "attribute".
     #[getter]
-    fn kind(&self) -> PyResult<String> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        match guard.doc().node_kind(self.id) {
-            Some(NodeKind::Document) => Ok("document".into()),
-            Some(NodeKind::Element(_)) => Ok("element".into()),
-            Some(NodeKind::Text(_)) => Ok("text".into()),
-            Some(NodeKind::Comment(_)) => Ok("comment".into()),
-            Some(NodeKind::ProcessingInstruction(_)) => Ok("processing_instruction".into()),
-            Some(NodeKind::CData(_)) => Ok("cdata".into()),
-            Some(NodeKind::Attribute(_, _)) => Ok("attribute".into()),
+    fn kind(&self, py: Python<'_>) -> PyResult<&'static str> {
+        let guard = self.doc.read_gil(py);
+        match guard.doc().node_kind_tag_of(self.id) {
+            Some(NodeKindTag::Document) => Ok("document"),
+            Some(NodeKindTag::Element) => Ok("element"),
+            Some(NodeKindTag::Text) => Ok("text"),
+            Some(NodeKindTag::Comment) => Ok("comment"),
+            Some(NodeKindTag::ProcessingInstruction) => Ok("processing_instruction"),
+            Some(NodeKindTag::CData) => Ok("cdata"),
+            Some(NodeKindTag::Attribute) => Ok("attribute"),
             None => Err(PyValueError::new_err("Invalid node")),
         }
     }
 
     /// The tag name (QName) for element nodes, or None for other node kinds.
     #[getter]
-    fn tag(&self) -> PyResult<Option<QName>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn tag(&self, py: Python<'_>) -> PyResult<Option<QName>> {
+        let guard = self.doc.read_gil(py);
         Ok(guard
             .doc()
-            .element(self.id)
-            .map(|el| QName::from_uqname(&el.name)))
+            .element_qname_parts(self.id)
+            .map(|(ns, pfx, local)| QName {
+                namespace_uri: ns.map(str::to_string),
+                prefix: pfx.map(str::to_string),
+                local_name: local.to_string(),
+            }))
     }
 
     /// The element's tag in Clark `{uri}local` notation, built natively, or
     /// None for non-element nodes.
-    ///
-    /// The etree `.tag` property is extremely hot (pyFF reads it per element
-    /// while scanning the tree). Returning the Clark string directly avoids
-    /// allocating an intermediate `QName` Python object and rebuilding the
-    /// string in Python on every access; a `None` result lets the caller fall
-    /// back to the comment/PI handling. An absent or empty namespace yields a
-    /// bare local name, matching lxml's no-namespace convention.
-    fn clark_tag(&self) -> PyResult<Option<String>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        Ok(guard.doc().element(self.id).map(|el| {
-            let q = &el.name;
-            match &q.namespace_uri {
-                Some(ns) if !ns.is_empty() => format!("{{{}}}{}", ns, q.local_name),
-                _ => q.local_name.to_string(),
-            }
-        }))
+    fn clark_tag(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        let guard = self.doc.read_gil(py);
+        Ok(guard
+            .doc()
+            .element_qname_parts(self.id)
+            .map(|(ns, _, local)| match ns {
+                Some(ns) if !ns.is_empty() => format!("{{{}}}{}", ns, local),
+                _ => local.to_string(),
+            }))
     }
 
     /// The text content for text/comment/cdata nodes, or None.
     #[getter]
-    fn text(&self) -> PyResult<Option<String>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn text(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        let guard = self.doc.read_gil(py);
         Ok(guard.doc().text_content(self.id).map(|s| s.to_string()))
     }
 
     /// Recursively collected text content of this node and all descendants.
     #[getter]
-    fn text_content(&self) -> PyResult<String> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn text_content(&self, py: Python<'_>) -> PyResult<String> {
+        let guard = self.doc.read_gil(py);
         Ok(guard.doc().text_content_deep(self.id))
     }
 
     /// For attribute nodes (e.g. from an XPath ``@name`` / attribute-axis
     /// selection), the attribute's string value; ``None`` for every other node
-    /// kind. The etree layer uses this to return attribute values as plain
-    /// strings, matching lxml's ``xpath("...//@attr")``.
+    /// kind.
     #[getter]
-    fn attribute_value(&self) -> PyResult<Option<String>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        match guard.doc().node_kind(self.id) {
-            Some(NodeKind::Attribute(_, value)) => Ok(Some(value.to_string())),
-            _ => Ok(None),
-        }
+    fn attribute_value(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        let guard = self.doc.read_gil(py);
+        Ok(guard.doc().attribute_value(self.id).map(str::to_string))
     }
 
     /// The text of the first Text or CDATA child, or None.
-    ///
-    /// This is a fast, zero-copy way to get the text content of simple elements
-    /// like `<name>value</name>`. Unlike `text_content`, this does not recurse.
     #[getter]
-    fn element_text(&self) -> PyResult<Option<String>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn element_text(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        let guard = self.doc.read_gil(py);
         Ok(guard.doc().element_text(self.id).map(|s| s.to_string()))
     }
 
     /// The list of attributes for element nodes.
     #[getter]
-    fn attributes(&self) -> PyResult<Vec<Attribute>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn attributes(&self, py: Python<'_>) -> PyResult<Vec<Attribute>> {
+        let guard = self.doc.read_gil(py);
         match guard.doc().element(self.id) {
             Some(el) => Ok(el.attributes.iter().map(Attribute::from_uattr).collect()),
             None => Ok(Vec::new()),
@@ -791,11 +836,13 @@ impl Node {
 
     /// Get an attribute value by local name.
     #[pyo3(signature = (name, namespace_uri=None))]
-    fn get_attribute(&self, name: &str, namespace_uri: Option<&str>) -> PyResult<Option<String>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn get_attribute(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        namespace_uri: Option<&str>,
+    ) -> PyResult<Option<String>> {
+        let guard = self.doc.read_gil(py);
         match namespace_uri {
             Some(ns) => Ok(guard
                 .doc()
@@ -809,49 +856,31 @@ impl Node {
     }
 
     /// Get an attribute value by exact namespace URI and local name.
-    ///
-    /// Unlike `get_attribute(name, None)`, which preserves the lower-level
-    /// pyuppsala API's historical local-name lookup, this treats `None` as
-    /// "no namespace". The etree layer needs that lxml-compatible behavior for
-    /// plain `elem.get("name")` reads.
     #[pyo3(signature = (name, namespace_uri=None))]
     fn get_attribute_exact(
         &self,
+        py: Python<'_>,
         name: &str,
         namespace_uri: Option<&str>,
     ) -> PyResult<Option<String>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        match guard.doc().element(self.id) {
-            Some(el) => Ok(el
-                .attributes
-                .iter()
-                .find(|a| {
-                    a.name.local_name.as_ref() == name
-                        && a.name.namespace_uri.as_deref() == namespace_uri
-                })
-                .map(|a| a.value.to_string())),
-            None => Ok(None),
-        }
+        let guard = self.doc.read_gil(py);
+        Ok(guard
+            .doc()
+            .get_attribute_exact(self.id, namespace_uri, name)
+            .map(str::to_string))
     }
 
     /// Set an attribute with XML-compatible value and namespace URI.
-    ///
-    /// Returns the previous value if any.
     #[pyo3(signature = (name, value, namespace_uri=None, prefix=None))]
     fn set_attribute(
         &self,
+        py: Python<'_>,
         name: &str,
         value: &str,
         namespace_uri: Option<&str>,
         prefix: Option<&str>,
     ) -> PyResult<Option<String>> {
-        let mut guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.doc.write_gil(py);
         guard.with_doc_mut(|_input, doc| match doc.element_mut(self.id) {
             Some(el) => {
                 validate_ncname(name, "attribute")?;
@@ -872,21 +901,14 @@ impl Node {
     }
 
     /// Remove an attribute. Returns the old value if any.
-    ///
-    /// `namespace_uri=None` removes the attribute that has *no* namespace and
-    /// the given local name; a namespace URI removes the attribute in exactly
-    /// that namespace. In both cases an attribute in a different namespace that
-    /// merely shares the local name is left untouched.
     #[pyo3(signature = (name, namespace_uri=None))]
     fn remove_attribute(
         &self,
+        py: Python<'_>,
         name: &str,
         namespace_uri: Option<&str>,
     ) -> PyResult<Option<String>> {
-        let mut guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.doc.write_gil(py);
         guard.with_doc_mut(|_input, doc| match doc.element_mut(self.id) {
             Some(el) => {
                 let pos = el.attributes.iter().position(|a| {
@@ -901,11 +923,8 @@ impl Node {
 
     /// The parent node, or None for the root.
     #[getter]
-    fn parent(&self) -> PyResult<Option<Node>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn parent(&self, py: Python<'_>) -> PyResult<Option<Node>> {
+        let guard = self.doc.read_gil(py);
         Ok(guard.doc().parent(self.id).map(|pid| Node {
             doc: Arc::clone(&self.doc),
             id: pid,
@@ -914,11 +933,8 @@ impl Node {
 
     /// The child nodes of this node.
     #[getter]
-    fn children(&self) -> PyResult<Vec<Node>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn children(&self, py: Python<'_>) -> PyResult<Vec<Node>> {
+        let guard = self.doc.read_gil(py);
         Ok(guard
             .doc()
             .children(self.id)
@@ -931,149 +947,58 @@ impl Node {
     }
 
     /// The children lxml treats as element content: elements, comments and
-    /// processing instructions, in document order. Text and CDATA children are
-    /// excluded because lxml exposes those via `.text`/`.tail` rather than as
-    /// indexable children.
-    ///
-    /// Filtered natively under a single lock (walking the sibling chain), versus
-    /// the etree layer otherwise materialising every child and querying each
-    /// one's kind over FFI. This is hot: pyFF's whole-tree visits (`list(elt)`
-    /// recursion) hit it once per element.
-    fn content_children(&self) -> PyResult<Vec<Node>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let mut out = Vec::new();
-        let mut child = guard.doc().first_child(self.id);
-        while let Some(cid) = child {
-            if matches!(
-                guard.doc().node_kind(cid),
-                Some(NodeKind::Element(_))
-                    | Some(NodeKind::Comment(_))
-                    | Some(NodeKind::ProcessingInstruction(_))
-            ) {
-                out.push(Node {
-                    doc: Arc::clone(&self.doc),
-                    id: cid,
-                });
-            }
-            child = guard.doc().next_sibling(cid);
-        }
-        Ok(out)
+    /// processing instructions, in document order.
+    fn content_children(&self, py: Python<'_>) -> PyResult<Vec<Node>> {
+        let guard = self.doc.read_gil(py);
+        let mut ids = Vec::new();
+        guard.doc().content_children_ids(self.id, &mut ids);
+        Ok(ids
+            .into_iter()
+            .map(|cid| Node {
+                doc: Arc::clone(&self.doc),
+                id: cid,
+            })
+            .collect())
     }
 
     /// The number of content children (elements, comments and processing
     /// instructions), counted natively without materialising any `Node`.
-    ///
-    /// Backs the etree layer's `_Element.__len__`. `list(elt)` asks for the
-    /// length as a sizing hint *and* then iterates, so a plain
-    /// `len(content_children())` built and threw away a whole `Vec<Node>` on the
-    /// length call alone; counting in place avoids that allocation on the hot
-    /// whole-tree-visit path.
-    fn content_child_count(&self) -> PyResult<usize> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let mut n = 0usize;
-        let mut child = guard.doc().first_child(self.id);
-        while let Some(cid) = child {
-            if matches!(
-                guard.doc().node_kind(cid),
-                Some(NodeKind::Element(_))
-                    | Some(NodeKind::Comment(_))
-                    | Some(NodeKind::ProcessingInstruction(_))
-            ) {
-                n += 1;
-            }
-            child = guard.doc().next_sibling(cid);
-        }
-        Ok(n)
+    fn content_child_count(&self, py: Python<'_>) -> PyResult<usize> {
+        let guard = self.doc.read_gil(py);
+        Ok(guard.doc().content_child_count(self.id))
     }
 
     /// The element's leading text/CDATA run as a single string (etree `.text`).
-    ///
-    /// ElementTree exposes `.text` as the contiguous run of Text/CDATA nodes that
-    /// starts at the first child; with `strip_cdata=False` that run can mix Text
-    /// and CDATA nodes, which the public string concatenates. Returns `None` when
-    /// the first child is not a text node (no leading text), matching lxml.
-    /// Walks the whole run under a single lock, versus the Python layer's per-node
-    /// `first_child`/`kind`/`text`/`next_sibling` FFI calls.
-    fn leading_text_run(&self) -> PyResult<Option<String>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let mut out: Option<String> = None;
-        let mut child = guard.doc().first_child(self.id);
-        while let Some(cid) = child {
-            match guard.doc().node_kind(cid) {
-                Some(NodeKind::Text(_)) | Some(NodeKind::CData(_)) => {
-                    let s = guard.doc().text_content(cid).unwrap_or("");
-                    out.get_or_insert_with(String::new).push_str(s);
-                    child = guard.doc().next_sibling(cid);
-                }
-                _ => break,
-            }
-        }
-        Ok(out)
+    fn leading_text_run(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        let guard = self.doc.read_gil(py);
+        Ok(leading_text_run_detached(guard.doc(), self.id))
     }
 
     /// The element's trailing text/CDATA run as a single string (etree `.tail`).
-    ///
-    /// The contiguous run of Text/CDATA nodes that starts at this node's next
-    /// sibling, concatenated; `None` when the next sibling is not a text node.
-    /// Single-lock equivalent of the Python `_following_text_run` + `_run_text`.
-    fn tail_text_run(&self) -> PyResult<Option<String>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn tail_text_run(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        let guard = self.doc.read_gil(py);
+        let doc = guard.doc();
         let mut out: Option<String> = None;
-        let mut sib = guard.doc().next_sibling(self.id);
+        let mut sib = doc.next_sibling(self.id);
         while let Some(sid) = sib {
-            match guard.doc().node_kind(sid) {
-                Some(NodeKind::Text(_)) | Some(NodeKind::CData(_)) => {
-                    let s = guard.doc().text_content(sid).unwrap_or("");
+            match doc.text_content(sid) {
+                Some(s) => {
                     out.get_or_insert_with(String::new).push_str(s);
-                    sib = guard.doc().next_sibling(sid);
+                    sib = doc.next_sibling(sid);
                 }
-                _ => break,
+                None => break,
             }
         }
         Ok(out)
     }
 
     /// A stable integer identity for this node within its Document.
-    ///
-    /// Two `Node` handles referring to the same underlying node return the same
-    /// value. Used by the etree layer to maintain an identity-stable proxy cache.
     #[getter]
     fn node_id(&self) -> usize {
         self.id.index()
     }
 
-    /// Return a lazy pre-order descendant iterator over this node and its
-    /// subtree, optionally filtered by tag, matching lxml's ``Element.iter``.
-    ///
-    /// The whole pre-order tree walk and tag matching run natively (one mutex
-    /// acquisition per ``__next__``, not per visited node), so the Python etree
-    /// layer only pays a proxy-wrap cost for the nodes that actually match
-    /// rather than walking every node in Python. This is the hot path that
-    /// dominated pyFF (see pyFF/performance.md): the aggregate has tens of
-    /// thousands of nodes and pyFF iterates it repeatedly.
-    ///
-    /// ``tag`` semantics follow lxml / ElementTree:
-    ///
-    /// * ``None`` yields elements, comments and processing instructions;
-    /// * ``"*"`` yields elements only;
-    /// * a Clark-notation name (``"{ns}local"`` or ``"local"``) yields only
-    ///   matching elements. An empty namespace (``"{}local"``) and a bare local
-    ///   name both match elements that have no namespace.
-    ///
-    /// The starting node itself is included when it qualifies (lxml includes
-    /// the context element in ``iter``).
+    /// Return a lazy pre-order descendant iterator over this node and its subtree.
     fn iter_descendants(&self, tag: Option<&str>) -> DescendantIterator {
         DescendantIterator {
             doc: Arc::clone(&self.doc),
@@ -1084,11 +1009,8 @@ impl Node {
 
     /// The first child node, or None.
     #[getter]
-    fn first_child(&self) -> PyResult<Option<Node>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn first_child(&self, py: Python<'_>) -> PyResult<Option<Node>> {
+        let guard = self.doc.read_gil(py);
         Ok(guard.doc().first_child(self.id).map(|cid| Node {
             doc: Arc::clone(&self.doc),
             id: cid,
@@ -1097,11 +1019,8 @@ impl Node {
 
     /// The last child node, or None.
     #[getter]
-    fn last_child(&self) -> PyResult<Option<Node>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn last_child(&self, py: Python<'_>) -> PyResult<Option<Node>> {
+        let guard = self.doc.read_gil(py);
         Ok(guard.doc().last_child(self.id).map(|cid| Node {
             doc: Arc::clone(&self.doc),
             id: cid,
@@ -1110,11 +1029,8 @@ impl Node {
 
     /// The next sibling node, or None.
     #[getter]
-    fn next_sibling(&self) -> PyResult<Option<Node>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn next_sibling(&self, py: Python<'_>) -> PyResult<Option<Node>> {
+        let guard = self.doc.read_gil(py);
         Ok(guard.doc().next_sibling(self.id).map(|sid| Node {
             doc: Arc::clone(&self.doc),
             id: sid,
@@ -1123,11 +1039,8 @@ impl Node {
 
     /// The previous sibling node, or None.
     #[getter]
-    fn previous_sibling(&self) -> PyResult<Option<Node>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn previous_sibling(&self, py: Python<'_>) -> PyResult<Option<Node>> {
+        let guard = self.doc.read_gil(py);
         Ok(guard.doc().previous_sibling(self.id).map(|sid| Node {
             doc: Arc::clone(&self.doc),
             id: sid,
@@ -1135,87 +1048,52 @@ impl Node {
     }
 
     /// The namespace declarations on this element as (prefix, uri) pairs.
-    ///
-    /// Only the `xmlns`/`xmlns:*` declarations attached to this element itself
-    /// are returned, not declarations inherited from ancestors. The prefix is
-    /// None for the default namespace (`xmlns="..."`). Returns an empty list for
-    /// non-element nodes.
     #[getter]
-    fn namespace_declarations(&self) -> PyResult<Vec<(Option<String>, String)>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        match guard.doc().element(self.id) {
-            Some(el) => Ok(el
-                .namespace_declarations
-                .iter()
-                .map(|(p, u)| {
-                    let prefix = if p.is_empty() {
-                        None
-                    } else {
-                        Some(p.to_string())
-                    };
-                    (prefix, u.to_string())
-                })
-                .collect()),
-            None => Ok(Vec::new()),
-        }
+    fn namespace_declarations(&self, py: Python<'_>) -> PyResult<Vec<(Option<String>, String)>> {
+        let guard = self.doc.read_gil(py);
+        let mut out = Vec::new();
+        guard.doc().for_each_ns_decl(self.id, |p, u| {
+            let prefix = if p.is_empty() {
+                None
+            } else {
+                Some(p.to_string())
+            };
+            out.push((prefix, u.to_string()));
+        });
+        Ok(out)
     }
 
-    /// In-scope namespace declarations for this element, as `(prefix, uri)`
-    /// pairs ordered outermost (root) first, so `dict(...)` of the result yields
-    /// inner declarations overriding outer ones. `prefix` is `None` for the
-    /// default namespace, matching lxml's `Element.nsmap` key convention.
-    ///
-    /// Walks this element and its ancestors in a single native pass (one lock)
-    /// rather than one FFI call per ancestor per declaration, which the etree
-    /// layer's `nsmap` property otherwise pays once per element when pyFF scans
-    /// the whole tree.
-    fn nsmap(&self) -> PyResult<Vec<(Option<String>, String)>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        // Collect this element and its ancestor elements, innermost first.
+    /// In-scope namespace declarations for this element, outermost first.
+    fn nsmap(&self, py: Python<'_>) -> PyResult<Vec<(Option<String>, String)>> {
+        let guard = self.doc.read_gil(py);
+        let doc = guard.doc();
         let mut chain: Vec<NodeId> = Vec::new();
         let mut cur = Some(self.id);
         while let Some(id) = cur {
-            match guard.doc().node_kind(id) {
-                Some(NodeKind::Element(_)) => {
-                    chain.push(id);
-                    cur = guard.doc().parent(id);
-                }
-                _ => break,
+            if doc.node_kind_tag_of(id) == Some(NodeKindTag::Element) {
+                chain.push(id);
+                cur = doc.parent(id);
+            } else {
+                break;
             }
         }
-        // Emit outermost first so a later (inner) entry wins under `dict(...)`.
         let mut pairs = Vec::new();
         for &id in chain.iter().rev() {
-            if let Some(NodeKind::Element(e)) = guard.doc().node_kind(id) {
-                for (p, u) in &e.namespace_declarations {
-                    let prefix = if p.is_empty() {
-                        None
-                    } else {
-                        Some(p.to_string())
-                    };
-                    pairs.push((prefix, u.to_string()));
-                }
-            }
+            doc.for_each_ns_decl(id, |p, u| {
+                let prefix = if p.is_empty() {
+                    None
+                } else {
+                    Some(p.to_string())
+                };
+                pairs.push((prefix, u.to_string()));
+            });
         }
         Ok(pairs)
     }
 
     /// Set the content of a Text, CDATA, or Comment node in place.
-    ///
-    /// Raises ValueError for other node kinds. Used by the etree layer to assign
-    /// element `.text`/`.tail` and comment text without recreating nodes. The
-    /// content must be XML-compatible text.
-    fn set_text(&self, content: &str) -> PyResult<()> {
-        let mut guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn set_text(&self, py: Python<'_>, content: &str) -> PyResult<()> {
+        let mut guard = self.doc.write_gil(py);
         guard.with_doc_mut(|_input, doc| match doc.node_kind_mut(self.id) {
             Some(NodeKind::Text(t)) => {
                 check_xml_string_compatible(content)?;
@@ -1240,54 +1118,32 @@ impl Node {
 
     /// The content of a Comment node, or None for other node kinds.
     #[getter]
-    fn comment_text(&self) -> PyResult<Option<String>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        match guard.doc().node_kind(self.id) {
-            Some(NodeKind::Comment(t)) => Ok(Some(t.to_string())),
-            _ => Ok(None),
-        }
+    fn comment_text(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        let guard = self.doc.read_gil(py);
+        Ok(guard.doc().comment_text(self.id).map(str::to_string))
     }
 
     /// The target of a ProcessingInstruction node, or None for other kinds.
     #[getter]
-    fn pi_target(&self) -> PyResult<Option<String>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        match guard.doc().node_kind(self.id) {
-            Some(NodeKind::ProcessingInstruction(pi)) => Ok(Some(pi.target.to_string())),
-            _ => Ok(None),
-        }
+    fn pi_target(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        let guard = self.doc.read_gil(py);
+        Ok(guard.doc().pi_parts(self.id).map(|(t, _)| t.to_string()))
     }
 
     /// The data of a ProcessingInstruction node, or None.
     #[getter]
-    fn pi_data(&self) -> PyResult<Option<String>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        match guard.doc().node_kind(self.id) {
-            Some(NodeKind::ProcessingInstruction(pi)) => {
-                Ok(pi.data.as_ref().map(|d| d.to_string()))
-            }
-            _ => Ok(None),
-        }
+    fn pi_data(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        let guard = self.doc.read_gil(py);
+        Ok(guard
+            .doc()
+            .pi_parts(self.id)
+            .and_then(|(_, d)| d.map(str::to_string)))
     }
 
     /// Set the XML-compatible data of a ProcessingInstruction node.
-    ///
-    /// Raises ValueError otherwise.
     #[pyo3(signature = (data=None))]
-    fn set_pi_data(&self, data: Option<&str>) -> PyResult<()> {
-        let mut guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn set_pi_data(&self, py: Python<'_>, data: Option<&str>) -> PyResult<()> {
+        let mut guard = self.doc.write_gil(py);
         guard.with_doc_mut(|_input, doc| match doc.node_kind_mut(self.id) {
             Some(NodeKind::ProcessingInstruction(pi)) => {
                 if let Some(data) = data {
@@ -1303,21 +1159,15 @@ impl Node {
     }
 
     /// Rename an element node's qualified name in place.
-    ///
-    /// Raises ValueError if the node is not an element. The namespace URI must
-    /// be XML-compatible text when present. Used by the etree layer for
-    /// `element.tag = ...` assignment.
     #[pyo3(signature = (local_name, namespace_uri=None, prefix=None))]
     fn set_qname(
         &self,
+        py: Python<'_>,
         local_name: &str,
         namespace_uri: Option<&str>,
         prefix: Option<&str>,
     ) -> PyResult<()> {
-        let mut guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.doc.write_gil(py);
         guard.with_doc_mut(|_input, doc| match doc.element_mut(self.id) {
             Some(el) => {
                 validate_ncname(local_name, "element")?;
@@ -1339,11 +1189,8 @@ impl Node {
 
     /// The line number of this node in the source document (1-based).
     #[getter]
-    fn line(&self) -> PyResult<usize> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn line(&self, py: Python<'_>) -> PyResult<usize> {
+        let guard = self.doc.read_gil(py);
         let byte_pos = match guard.doc().node_range(self.id) {
             Some(r) => r.start,
             None => return Ok(1),
@@ -1360,11 +1207,8 @@ impl Node {
 
     /// The column number of this node in the source document (1-based).
     #[getter]
-    fn column(&self) -> PyResult<usize> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn column(&self, py: Python<'_>) -> PyResult<usize> {
+        let guard = self.doc.read_gil(py);
         let byte_pos = match guard.doc().node_range(self.id) {
             Some(r) => r.start,
             None => return Ok(1),
@@ -1380,26 +1224,16 @@ impl Node {
     }
 
     /// The byte range (start, end) of this node in the original source, or None.
-    ///
-    /// Returns None for programmatically created nodes.
     #[getter]
-    fn source_range(&self) -> PyResult<Option<(usize, usize)>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn source_range(&self, py: Python<'_>) -> PyResult<Option<(usize, usize)>> {
+        let guard = self.doc.read_gil(py);
         Ok(guard.doc().node_range(self.id).map(|r| (r.start, r.end)))
     }
 
     /// The original source text of this node, or None.
-    ///
-    /// Returns None for programmatically created nodes.
     #[getter]
-    fn source(&self) -> PyResult<Option<String>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn source(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        let guard = self.doc.read_gil(py);
         match guard.doc().node_range(self.id) {
             Some(range) if range.end <= guard.input().len() => {
                 Ok(Some(guard.input()[range].to_string()))
@@ -1410,15 +1244,12 @@ impl Node {
 
     /// Serialize this node and its subtree to XML.
     fn to_xml(&self, py: Python<'_>) -> PyResult<String> {
-        // Subtree serialization is pure Rust producing a String; run it
-        // detached (GIL released), locking the doc inside the closure.
-        let shared = Arc::clone(&self.doc);
+        let detached = DocLock::enter_detached(&self.doc, py);
         let id = self.id;
-        py.detach(|| {
-            let guard = shared.lock().map_err(|e| e.to_string())?;
-            Ok::<_, String>(guard.doc().node_to_xml(id))
-        })
-        .map_err(PyRuntimeError::new_err)
+        Ok(py.detach(move || {
+            let guard = detached.read();
+            guard.doc().node_to_xml(id)
+        }))
     }
 
     /// Serialize this node and its subtree to XML with formatting options.
@@ -1429,27 +1260,16 @@ impl Node {
         indent: Option<&str>,
         expand_empty_elements: bool,
     ) -> PyResult<String> {
-        // Node-level (fragment) serialization never emits a DOCTYPE, so
-        // `include_doctype` is fixed to false here. DOCTYPE round-tripping is
-        // only meaningful for whole-document serialization (see
-        // `Document.to_xml_with_options`).
         let opts = make_write_options(indent, expand_empty_elements, false);
-        let shared = Arc::clone(&self.doc);
+        let detached = DocLock::enter_detached(&self.doc, py);
         let id = self.id;
-        py.detach(|| {
-            let guard = shared.lock().map_err(|e| e.to_string())?;
-            Ok::<_, String>(guard.doc().node_to_xml_with_options(id, &opts))
-        })
-        .map_err(PyRuntimeError::new_err)
+        Ok(py.detach(move || {
+            let guard = detached.read();
+            guard.doc().node_to_xml_with_options(id, &opts)
+        }))
     }
 
-    /// Serialize this node like `to_xml_with_options`, then add to its start
-    /// tag the in-scope namespace declarations it inherits from ancestors but
-    /// does not declare itself, so a serialized sub-element re-parses on its
-    /// own (lxml keeps in-scope declarations on the serialization root). A
-    /// document root, a node without an element ancestor, and a non-element
-    /// serialize unchanged. One lock, GIL released; replaces the etree layer's
-    /// per-call `nsmap` + Python start-tag scan + string splice.
+    /// Serialize this node standalone (with inherited ancestor namespaces).
     #[pyo3(signature = (indent=None, expand_empty_elements=false))]
     fn to_xml_standalone<'py>(
         &self,
@@ -1458,26 +1278,18 @@ impl Node {
         expand_empty_elements: bool,
     ) -> PyResult<Bound<'py, PyString>> {
         let opts = make_write_options(indent, expand_empty_elements, false);
-        // Serialize with the GIL released, then (GIL re-acquired) copy the
-        // scratch buffer into the Python object. The buffer is thread-local,
-        // so the two phases see the same bytes without holding a borrow across
-        // the detach boundary.
-        self.serialize_standalone_into_scratch(py, &opts)?;
-        Ok(SERIALIZE_SCRATCH.with(|cell| {
+        self.serialize_standalone_bytes_into_scratch(py, &opts, false);
+        Ok(SERIALIZE_SCRATCH_BYTES.with(|cell| {
             let mut buf = cell.borrow_mut();
-            let s = PyString::new(py, &buf);
-            release_scratch(&mut buf);
+            // SAFETY: `write_node_standalone_bytes` writes valid UTF-8.
+            let text = unsafe { std::str::from_utf8_unchecked(&buf) };
+            let s = PyString::new(py, text);
+            release_scratch_bytes(&mut buf);
             s
         }))
     }
 
-    /// `to_xml_standalone` delivered as `bytes`: UTF-8 when `ascii` is false,
-    /// otherwise ASCII with every non-ASCII character written as a decimal
-    /// character reference (`&#8364;`), which is what Python's
-    /// `str.encode("ascii", "xmlcharrefreplace")` produces. The etree layer's
-    /// default `tostring()` returns ASCII bytes, so this skips building a
-    /// multi-megabyte Python `str` from the UTF-8 buffer only to encode it
-    /// straight back; the bytes object is filled from the Rust buffer.
+    /// `to_xml_standalone` delivered as `bytes` in a single pass.
     #[pyo3(signature = (indent=None, expand_empty_elements=false, ascii=true))]
     fn to_xml_bytes_standalone<'py>(
         &self,
@@ -1487,121 +1299,34 @@ impl Node {
         ascii: bool,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let opts = make_write_options(indent, expand_empty_elements, false);
-        self.serialize_standalone_into_scratch(py, &opts)?;
-        Ok(SERIALIZE_SCRATCH.with(|cell| {
+        self.serialize_standalone_bytes_into_scratch(py, &opts, ascii);
+        Ok(SERIALIZE_SCRATCH_BYTES.with(|cell| {
             let mut buf = cell.borrow_mut();
-            // UTF-8 output, or ASCII output of an already-ASCII document, is
-            // the buffer itself. Only a non-ASCII document on the ASCII path
-            // needs the character-reference rewrite into the second buffer.
-            let out = if !ascii || buf.is_ascii() {
-                PyBytes::new(py, buf.as_bytes())
-            } else {
-                SERIALIZE_SCRATCH_BYTES.with(|bcell| {
-                    let mut bytes = bcell.borrow_mut();
-                    bytes.clear();
-                    charref_non_ascii(&buf, &mut bytes);
-                    let out = PyBytes::new(py, &bytes);
-                    if bytes.capacity() > SERIALIZE_SCRATCH_KEEP {
-                        *bytes = Vec::new();
-                    }
-                    out
-                })
-            };
-            release_scratch(&mut buf);
+            let out = PyBytes::new(py, &buf);
+            release_scratch_bytes(&mut buf);
             out
         }))
     }
 
     /// Does any element in this subtree carry a bare name (no prefix and no
-    /// namespace) while a non-empty default namespace is in effect, counting
-    /// `inherited_default` as the default namespace in scope at this node?
-    /// The etree layer uses this to decide whether lexical default-namespace
-    /// serialization needs a qualified copy; a native walk because the check
-    /// runs on every `tostring` whose output contains `xmlns=""`.
+    /// namespace) while a non-empty default namespace is in effect?
     #[pyo3(signature = (inherited_default=None))]
     fn has_bare_name_under_default_namespace(
         &self,
+        py: Python<'_>,
         inherited_default: Option<&str>,
     ) -> PyResult<bool> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let doc = guard.doc();
-        let root = self.id;
-        // Pre-order pointer walk (first-child / next-sibling / parent), so the
-        // common case allocates nothing. `scope` records only the elements
-        // that declare a default namespace, with the default in effect above
-        // them, and is unwound as the walk climbs back past them.
-        let mut scope: Vec<(NodeId, Option<&str>)> = Vec::new();
-        let mut default_ns = inherited_default;
-        let mut cur = root;
-        loop {
-            let mut has_children = false;
-            if let Some(el) = doc.element(cur) {
-                // The element's own `xmlns` (empty prefix) declaration, if any:
-                // `Some(None)` for `xmlns=""`, which *stops* qualification below
-                // this point, `Some(Some(uri))` for a real default, `None` when
-                // the element declares no default and inherits the current one.
-                let mut declared: Option<Option<&str>> = None;
-                for (prefix, uri) in &el.namespace_declarations {
-                    if prefix.is_empty() {
-                        declared = Some(if uri.is_empty() { None } else { Some(uri) });
-                    }
-                }
-                if let Some(d) = declared {
-                    scope.push((cur, default_ns));
-                    default_ns = d;
-                }
-                // A bare name is one the parser left unqualified: no prefix and
-                // no namespace. Under a non-empty default it would serialize as
-                // if it were in that namespace, which is what the caller must
-                // avoid by qualifying a copy.
-                if default_ns.is_some()
-                    && el.name.prefix.is_none()
-                    && el.name.namespace_uri.is_none()
-                {
-                    return Ok(true);
-                }
-                if let Some(c) = doc.first_child(cur) {
-                    cur = c;
-                    has_children = true;
-                }
-            }
-            // Non-elements (text, comments, PIs) have no children and no
-            // declarations; they just fall through to the sibling/climb step.
-            if has_children {
-                continue;
-            }
-            // Leave `cur`, then move to its next sibling or climb.
-            loop {
-                if cur == root {
-                    return Ok(false);
-                }
-                if let Some(&(id, saved)) = scope.last() {
-                    if id == cur {
-                        default_ns = saved;
-                        scope.pop();
-                    }
-                }
-                if let Some(s) = doc.next_sibling(cur) {
-                    cur = s;
-                    break;
-                }
-                match doc.parent(cur) {
-                    Some(p) => cur = p,
-                    None => return Ok(false),
-                }
-            }
-        }
+        let guard = self.doc.read_gil(py);
+        Ok(has_bare_name_under_default_ns_doc(
+            guard.doc(),
+            self.id,
+            inherited_default,
+        ))
     }
 
     /// Find descendant elements by local tag name.
-    fn get_elements_by_tag_name(&self, name: &str) -> PyResult<Vec<Node>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn get_elements_by_tag_name(&self, py: Python<'_>, name: &str) -> PyResult<Vec<Node>> {
+        let guard = self.doc.read_gil(py);
         Ok(guard
             .doc()
             .get_elements_by_tag_name(name)
@@ -1614,11 +1339,13 @@ impl Node {
     }
 
     /// Find descendant elements by namespace URI and local tag name.
-    fn get_elements_by_tag_name_ns(&self, namespace_uri: &str, name: &str) -> PyResult<Vec<Node>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn get_elements_by_tag_name_ns(
+        &self,
+        py: Python<'_>,
+        namespace_uri: &str,
+        name: &str,
+    ) -> PyResult<Vec<Node>> {
+        let guard = self.doc.read_gil(py);
         Ok(guard
             .doc()
             .get_elements_by_tag_name_ns(namespace_uri, name)
@@ -1633,13 +1360,11 @@ impl Node {
     /// Find the first direct child element matching the given namespace URI and local name.
     fn first_child_element_by_name_ns(
         &self,
+        py: Python<'_>,
         namespace_uri: &str,
         local_name: &str,
     ) -> PyResult<Option<Node>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let guard = self.doc.read_gil(py);
         Ok(guard
             .doc()
             .first_child_element_by_name_ns(self.id, namespace_uri, local_name)
@@ -1652,13 +1377,11 @@ impl Node {
     /// Find all direct child elements matching the given namespace URI and local name.
     fn child_elements_by_name_ns(
         &self,
+        py: Python<'_>,
         namespace_uri: &str,
         local_name: &str,
     ) -> PyResult<Vec<Node>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let guard = self.doc.read_gil(py);
         Ok(guard
             .doc()
             .child_elements_by_name_ns(self.id, namespace_uri, local_name)
@@ -1671,41 +1394,56 @@ impl Node {
     }
 
     /// Check whether this element matches the given namespace URI and local name.
-    ///
-    /// Returns False for non-element nodes.
-    fn matches_name_ns(&self, namespace_uri: &str, local_name: &str) -> PyResult<bool> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        match guard.doc().element(self.id) {
-            Some(el) => Ok(el.matches_name_ns(namespace_uri, local_name)),
-            None => Ok(false),
-        }
+    fn matches_name_ns(
+        &self,
+        py: Python<'_>,
+        namespace_uri: &str,
+        local_name: &str,
+    ) -> PyResult<bool> {
+        let guard = self.doc.read_gil(py);
+        Ok(guard
+            .doc()
+            .element_qname_parts(self.id)
+            .is_some_and(|(ns, _, local)| ns == Some(namespace_uri) && local == local_name))
     }
 
-    fn __repr__(&self) -> PyResult<String> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        match guard.doc().node_kind(self.id) {
-            Some(NodeKind::Element(el)) => Ok(format!("Node(<{}>)", el.name.prefixed_name())),
-            Some(NodeKind::Text(t)) => {
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let guard = self.doc.read_gil(py);
+        let doc = guard.doc();
+        match doc.node_kind_tag_of(self.id) {
+            Some(NodeKindTag::Element) => {
+                let (_, pfx, local) = doc.element_qname_parts(self.id).unwrap();
+                match pfx {
+                    Some(p) => Ok(format!("Node(<{}:{}>)", p, local)),
+                    None => Ok(format!("Node(<{}>)", local)),
+                }
+            }
+            Some(NodeKindTag::Text) => {
+                let t = doc.text_content(self.id).unwrap_or("");
                 let preview: String = t.chars().take(30).collect();
                 Ok(format!("Node(text='{}')", preview))
             }
-            Some(NodeKind::Comment(c)) => {
+            Some(NodeKindTag::Comment) => {
+                let c = doc.comment_text(self.id).unwrap_or("");
                 let preview: String = c.chars().take(30).collect();
                 Ok(format!("Node(comment='{}')", preview))
             }
-            Some(NodeKind::Document) => Ok("Node(document)".into()),
-            Some(NodeKind::CData(cd)) => {
+            Some(NodeKindTag::Document) => Ok("Node(document)".into()),
+            Some(NodeKindTag::CData) => {
+                let cd = doc.text_content(self.id).unwrap_or("");
                 let preview: String = cd.chars().take(30).collect();
                 Ok(format!("Node(cdata='{}')", preview))
             }
-            Some(NodeKind::ProcessingInstruction(pi)) => Ok(format!("Node(pi='{}')", pi.target)),
-            Some(NodeKind::Attribute(q, _)) => Ok(format!("Node(attr='{}')", q.prefixed_name())),
+            Some(NodeKindTag::ProcessingInstruction) => {
+                let (target, _) = doc.pi_parts(self.id).unwrap();
+                Ok(format!("Node(pi='{}')", target))
+            }
+            Some(NodeKindTag::Attribute) => match doc.node_kind(self.id) {
+                Some(NodeKind::Attribute(q, _)) => {
+                    Ok(format!("Node(attr='{}')", q.prefixed_name()))
+                }
+                _ => Ok("Node(invalid)".into()),
+            },
             None => Ok("Node(invalid)".into()),
         }
     }
@@ -1715,20 +1453,14 @@ impl Node {
     }
 
     /// Number of child nodes.
-    fn __len__(&self) -> PyResult<usize> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        Ok(guard.doc().children(self.id).len())
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        let guard = self.doc.read_gil(py);
+        Ok(guard.doc().children_count(self.id))
     }
 
     /// Iterate over child nodes.
-    fn __iter__(&self) -> PyResult<NodeIterator> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn __iter__(&self, py: Python<'_>) -> PyResult<NodeIterator> {
+        let guard = self.doc.read_gil(py);
         let children: Vec<NodeId> = guard.doc().children(self.id);
         Ok(NodeIterator {
             doc: Arc::clone(&self.doc),
@@ -1738,18 +1470,13 @@ impl Node {
     }
 
     /// Get a child node by index.
-    fn __getitem__(&self, index: isize) -> PyResult<Node> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn __getitem__(&self, py: Python<'_>, index: isize) -> PyResult<Node> {
+        let guard = self.doc.read_gil(py);
         let children = guard.doc().children(self.id);
         let len = children.len() as isize;
         let idx = if index < 0 { len + index } else { index };
         if idx < 0 || idx >= len {
-            return Err(pyo3::exceptions::PyIndexError::new_err(
-                "child index out of range",
-            ));
+            return Err(PyIndexError::new_err("child index out of range"));
         }
         Ok(Node {
             doc: Arc::clone(&self.doc),
@@ -1763,27 +1490,47 @@ impl Node {
 }
 
 // ---------------------------------------------------------------------------
-// ElementBase -- native base class for the etree `_Element`
+// ElementBase (`_Element`) -- native freelist etree element proxy
 // ---------------------------------------------------------------------------
 
-/// The etree `Comment` / `ProcessingInstruction` factory callables and the
-/// Python tag-setter helper, registered once from `etree.py` at import time via
-/// `_register_element_helpers`. The native `.tag` getter must return the *exact*
-/// `Comment` / `ProcessingInstruction` objects for comment/PI nodes so that
-/// `elem.tag is Comment` holds (lxml compatibility), and the `.tag` setter
-/// delegates the (cold) namespace-finalisation logic back to Python rather than
-/// re-implementing `_finalize_element_ns` / `_prefix_for_ns` in Rust.
 static COMMENT_FACTORY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static PI_FACTORY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static SET_TAG_CB: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static SET_TEXT_CB: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static SET_TAIL_CB: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static ETREE_XML_SYNTAX_ERROR: PyOnceLock<Py<pyo3::types::PyType>> = PyOnceLock::new();
+static ELEMENT_TYPE: PyOnceLock<Py<pyo3::types::PyType>> = PyOnceLock::new();
 
-/// Register the etree helper callables the native `ElementBase` needs. Called
-/// once from `pyuppsala.etree` at import; subsequent calls are ignored. The
-/// `set_*` callbacks carry the cold, mutation-heavy property setters (renaming,
-/// text/tail replacement) that stay in Python; the matching getters are native.
+struct ColdElementMethods {
+    repr: Py<PyAny>,
+    attrib: Py<PyAny>,
+    set: Py<PyAny>,
+    setitem: Py<PyAny>,
+    delitem: Py<PyAny>,
+    index: Py<PyAny>,
+    insert: Py<PyAny>,
+    remove: Py<PyAny>,
+    replace: Py<PyAny>,
+    addnext: Py<PyAny>,
+    addprevious: Py<PyAny>,
+    makeelement: Py<PyAny>,
+    itersiblings: Py<PyAny>,
+    iterancestors: Py<PyAny>,
+    iterdescendants: Py<PyAny>,
+    itertext: Py<PyAny>,
+    getroottree: Py<PyAny>,
+    xinclude: Py<PyAny>,
+    xpath: Py<PyAny>,
+    find: Py<PyAny>,
+    findall: Py<PyAny>,
+    findtext: Py<PyAny>,
+    iterfind: Py<PyAny>,
+}
+
+static COLD_METHODS: PyOnceLock<ColdElementMethods> = PyOnceLock::new();
+
+/// Register Python factory/setter callbacks used by `_Element` for Comment/PI
+/// tags and `.tag`/`.text`/`.tail` mutations. Called once on `pyuppsala.etree` import.
 #[pyfunction]
 fn _register_element_helpers(
     py: Python<'_>,
@@ -1801,7 +1548,48 @@ fn _register_element_helpers(
     Ok(())
 }
 
-/// Register etree-layer exception classes used by native streaming APIs.
+/// Register Python fallback implementations for cold `_Element` methods (such as
+/// `attrib`, `xpath`, `xinclude`, and complex ElementPath queries). Called once
+/// on `pyuppsala.etree` import.
+#[pyfunction]
+fn _register_element_cold_methods(py: Python<'_>, methods: &Bound<'_, PyDict>) -> PyResult<()> {
+    let get = |k: &str| -> PyResult<Py<PyAny>> {
+        methods
+            .get_item(k)?
+            .ok_or_else(|| PyValueError::new_err(format!("missing cold method helper: {}", k)))
+            .map(|v| v.unbind())
+    };
+    let cold = ColdElementMethods {
+        repr: get("repr")?,
+        attrib: get("attrib")?,
+        set: get("set")?,
+        setitem: get("setitem")?,
+        delitem: get("delitem")?,
+        index: get("index")?,
+        insert: get("insert")?,
+        remove: get("remove")?,
+        replace: get("replace")?,
+        addnext: get("addnext")?,
+        addprevious: get("addprevious")?,
+        makeelement: get("makeelement")?,
+        itersiblings: get("itersiblings")?,
+        iterancestors: get("iterancestors")?,
+        iterdescendants: get("iterdescendants")?,
+        itertext: get("itertext")?,
+        getroottree: get("getroottree")?,
+        xinclude: get("xinclude")?,
+        xpath: get("xpath")?,
+        find: get("find")?,
+        findall: get("findall")?,
+        findtext: get("findtext")?,
+        iterfind: get("iterfind")?,
+    };
+    let _ = COLD_METHODS.set(py, cold);
+    Ok(())
+}
+
+/// Register `pyuppsala.etree.XMLSyntaxError` so native etree parse fast paths
+/// raise the exact lxml-compatible exception class directly.
 #[pyfunction]
 fn _register_etree_exceptions(
     py: Python<'_>,
@@ -1811,8 +1599,13 @@ fn _register_etree_exceptions(
     Ok(())
 }
 
-/// Invoke a registered Python setter callback `cb(self, value)`; used by the
-/// native text/tail/tag setters to delegate the cold mutation logic to Python.
+#[inline]
+fn cold_methods(py: Python<'_>) -> PyResult<&ColdElementMethods> {
+    COLD_METHODS
+        .get(py)
+        .ok_or_else(|| PyRuntimeError::new_err("etree cold methods not registered"))
+}
+
 fn call_setter(
     cell: &PyOnceLock<Py<PyAny>>,
     slf: Bound<'_, ElementBase>,
@@ -1826,109 +1619,127 @@ fn call_setter(
     Ok(())
 }
 
-/// Return an owned clone of a registered factory object (the `Comment` /
-/// `ProcessingInstruction` callables). Fails fast with the same error as
-/// `call_setter` if the etree helpers were never registered, rather than
-/// silently returning `None` and masking an import/initialization bug.
 fn registered_factory(py: Python<'_>, cell: &PyOnceLock<Py<PyAny>>) -> PyResult<Py<PyAny>> {
     cell.get(py)
         .map(|f| f.clone_ref(py))
         .ok_or_else(|| PyRuntimeError::new_err("etree element helpers not registered"))
 }
 
-/// The etree `_Element` type object, registered once from `etree.py` right
-/// after the class definition. The native proxy cache (`DocHolderBase`)
-/// constructs `_Element` instances directly through this type object on a
-/// cache miss -- `type.__call__` runs only the PyO3-generated `tp_new`
-/// (`ElementBase::new`), since `_Element` defines no `__init__`, so no Python
-/// frame executes on the miss path and none at all on a hit.
-static ELEMENT_TYPE: PyOnceLock<Py<pyo3::types::PyType>> = PyOnceLock::new();
-
-/// Register the concrete etree `_Element` class used by the native proxy
-/// cache. Called once from `pyuppsala.etree` at import; later calls are
-/// ignored (first registration wins, matching `_register_element_helpers`).
+/// Register the Python `_Element` type object for native proxy construction.
 #[pyfunction]
 fn _register_element_type(py: Python<'_>, element_type: Py<pyo3::types::PyType>) -> PyResult<()> {
     let _ = ELEMENT_TYPE.set(py, element_type);
     Ok(())
 }
 
-/// Subclassable native base for `pyuppsala.etree._Element`.
+/// Singleton empty iterator returned by `_Element.__iter__` on leaf elements
+/// and by `_Element.iter(tag)` when a namespace URI does not exist in the doc.
+#[pyclass(frozen, name = "_EmptyIterator")]
+struct EmptyIterator;
+
+#[pymethods]
+impl EmptyIterator {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+    fn __next__(&self) -> Option<Py<PyAny>> {
+        None
+    }
+}
+
+static EMPTY_ITER: PyOnceLock<Py<EmptyIterator>> = PyOnceLock::new();
+
+#[inline]
+fn empty_iter(py: Python<'_>) -> PyResult<Py<PyAny>> {
+    if let Some(it) = EMPTY_ITER.get(py) {
+        return Ok(it.clone_ref(py).into_any());
+    }
+    let created = Py::new(py, EmptyIterator)?;
+    let _ = EMPTY_ITER.set(py, created.clone_ref(py));
+    Ok(created.into_any())
+}
+
+/// Native, frozen, freelist-pooled etree `_Element` view over a node in a `Document`.
 ///
-/// The etree layer's `_Element` is a live, identity-stable view over a node in
-/// a native `Document`. Historically it was a pure-Python class holding three
-/// slots (`_holder`, `_node`, `_id`); this base lets the hot methods move into
-/// Rust one area at a time while the Python `_Element` subclass keeps the colder
-/// methods (mutation, serialization, find, xinclude). Because every proxy is the
-/// same type and shares one per-document cache, the move must be all-or-nothing
-/// at the *type* level, hence a subclassable base rather than a parallel class.
-///
-/// State mirrors the old slots and is exposed under the same names (`_holder`,
-/// `_node`, `_id`) as read/write properties, so the existing Python methods and
-/// the cross-tree `_repoint_subtree` keep working unchanged: the cache still
-/// refreshes `_node` after mutations and repoint still re-points `_holder`/
-/// `_node`/`_id`. `weakref` is enabled so the per-document proxy cache can hold
-/// callback-free `weakref.ref`s to these instances.
-#[pyclass(subclass, weakref, name = "_ElementBase")]
+/// Marked `frozen` so PyO3 eliminates runtime `PyClassBorrowChecker` checks on
+/// every `.tag`, `__len__`, `__iter__`, `.get`, etc. Compact 24-byte layout.
+#[pyclass(frozen, weakref, name = "_Element", freelist = 4096)]
 struct ElementBase {
-    /// The Python `_DocHolder` that owns the document and the proxy cache.
-    holder: Py<PyAny>,
-    /// Native document this proxy currently points into.
-    ///
-    /// Older versions stored a Python `Node` object here. That made every
-    /// transient `_Element` proxy allocate and later free an extra pyclass
-    /// wrapper during tree walks. Keeping the Rust handle directly removes that
-    /// allocation from the hot proxy-cache miss path; the public `_node`
-    /// property still materializes a `Node` object on demand for Python code.
-    doc: SharedDoc,
-    /// The node's stable per-document id (mirrors `Node.node_id`).
-    node_id: usize,
+    holder: UnsafeCell<Py<DocHolderBase>>,
+    node_id: Cell<usize>,
+    self_ptr: Cell<*mut pyo3::ffi::PyObject>,
+}
+
+// SAFETY: `holder`/`node_id`/`self_ptr` are only ever read/written while holding the Python GIL.
+unsafe impl Send for ElementBase {}
+unsafe impl Sync for ElementBase {}
+
+impl Drop for ElementBase {
+    fn drop(&mut self) {
+        let ptr = self.self_ptr.get();
+        if ptr.is_null() {
+            return;
+        }
+        // CPython `tp_dealloc` always runs with the GIL held.
+        // `DocHolderBase` is `frozen`, so `get()` needs neither `Python::attach`
+        // nor any runtime RefCell borrow check!
+        let state = unsafe { &mut *self.holder_ref().state.get() };
+        let nid = self.node_id.get();
+        if let Some(slot) = state.proxies.get_mut(nid) {
+            if *slot == ptr {
+                *slot = std::ptr::null_mut();
+                state.live_count = state.live_count.saturating_sub(1);
+            }
+        }
+    }
 }
 
 impl ElementBase {
+    #[inline(always)]
+    fn holder_py(&self) -> &Py<DocHolderBase> {
+        // SAFETY: only accessed under the GIL; never mutably aliased across calls.
+        unsafe { &*self.holder.get() }
+    }
+
+    #[inline(always)]
+    fn holder_ref(&self) -> &DocHolderBase {
+        self.holder_py().get()
+    }
+
+    #[inline(always)]
+    unsafe fn set_holder_py(&self, new_holder: Py<DocHolderBase>) {
+        *self.holder.get() = new_holder;
+    }
+
+    #[inline(always)]
+    fn shared_doc(&self) -> SharedDoc {
+        Arc::clone(&self.holder_ref().shared)
+    }
+
+    #[inline(always)]
     fn node_handle(&self) -> Node {
         Node {
-            doc: Arc::clone(&self.doc),
-            id: NodeId::new(self.node_id),
+            doc: self.shared_doc(),
+            id: NodeId::new(self.node_id.get()),
         }
     }
 
-    fn sibling_proxy(slf: &Bound<'_, Self>, next: bool) -> PyResult<Option<Py<PyAny>>> {
-        let py = slf.py();
-        let (holder, sibling) = {
-            let cell = slf.borrow();
-            let guard = cell
-                .doc
-                .lock()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            let mut sid = if next {
-                guard.doc().next_sibling(NodeId::new(cell.node_id))
+    fn sibling_proxy(&self, py: Python<'_>, next: bool) -> PyResult<Option<Py<PyAny>>> {
+        let h_py = self.holder_py();
+        let sibling = {
+            let guard = h_py.get().shared.read_gil(py);
+            let id = NodeId::new(self.node_id.get());
+            if next {
+                guard.doc().next_content_sibling(id)
             } else {
-                guard.doc().previous_sibling(NodeId::new(cell.node_id))
-            };
-            while let Some(id) = sid {
-                match guard.doc().node_kind(id) {
-                    Some(NodeKind::Text(_)) | Some(NodeKind::CData(_)) => {
-                        sid = if next {
-                            guard.doc().next_sibling(id)
-                        } else {
-                            guard.doc().previous_sibling(id)
-                        };
-                    }
-                    _ => break,
-                }
+                guard.doc().prev_content_sibling(id)
             }
-            (cell.holder.clone_ref(py), sid)
         };
         match sibling {
-            Some(id) => {
-                let holder = holder.bind(py).cast::<DocHolderBase>()?.clone();
-                Ok(Some(DocHolderBase::proxy_for_id(
-                    &holder,
-                    id.index(),
-                    None,
-                )?))
-            }
+            Some(id) => Ok(Some(DocHolderBase::proxy_for_id(
+                h_py.bind(py),
+                id.index(),
+            )?)),
             None => Ok(None),
         }
     }
@@ -1940,36 +1751,29 @@ impl ElementBase {
     #[pyo3(signature = (holder, node=None, node_id=0))]
     fn new(
         py: Python<'_>,
-        holder: Py<PyAny>,
+        holder: Py<DocHolderBase>,
         node: Option<Py<Node>>,
         node_id: usize,
     ) -> PyResult<Self> {
-        let (doc, id) = match node {
-            Some(node) => {
-                let node_ref = node.bind(py).borrow();
-                (Arc::clone(&node_ref.doc), node_ref.id.index())
-            }
-            None => {
-                let holder_ref = holder.bind(py).cast::<DocHolderBase>()?;
-                let doc = holder_ref.borrow().doc.clone_ref(py);
-                (Arc::clone(&doc.bind(py).borrow().inner), node_id)
-            }
+        let id = match node {
+            Some(node) => node.bind(py).borrow().id.index(),
+            None => node_id,
         };
         Ok(ElementBase {
-            holder,
-            doc,
-            node_id: id,
+            holder: UnsafeCell::new(holder),
+            node_id: Cell::new(id),
+            self_ptr: Cell::new(std::ptr::null_mut()),
         })
     }
 
     #[getter(_holder)]
-    fn get_holder(&self, py: Python<'_>) -> Py<PyAny> {
-        self.holder.clone_ref(py)
+    fn get_holder(&self, py: Python<'_>) -> Py<DocHolderBase> {
+        self.holder_py().clone_ref(py)
     }
 
     #[setter(_holder)]
-    fn set_holder(&mut self, value: Py<PyAny>) {
-        self.holder = value;
+    fn set_holder(&self, value: Py<DocHolderBase>) {
+        unsafe { self.set_holder_py(value) };
     }
 
     #[getter(_node)]
@@ -1978,96 +1782,56 @@ impl ElementBase {
     }
 
     #[setter(_node)]
-    fn set_node(&mut self, value: Py<Node>) {
-        Python::attach(|py| {
-            let node = value.bind(py).borrow();
-            self.doc = Arc::clone(&node.doc);
-            self.node_id = node.id.index();
-        });
+    fn set_node(&self, py: Python<'_>, value: Py<Node>) {
+        let node = value.bind(py).borrow();
+        self.node_id.set(node.id.index());
     }
 
     #[getter(_id)]
     fn get_id(&self) -> usize {
-        self.node_id
+        self.node_id.get()
     }
 
     #[setter(_id)]
-    fn set_id(&mut self, value: usize) {
-        self.node_id = value;
+    fn set_id(&self, value: usize) {
+        self.node_id.set(value);
     }
 
-    /// The number of child elements (and comments/PIs) -- etree `__len__`.
-    ///
-    /// Counts natively without materialising the child list (see
-    /// `Node.content_child_count`), since `list(elt)` asks for the length as a
-    /// sizing hint before iterating.
-    fn __len__(&self) -> PyResult<usize> {
-        self.node_handle().content_child_count()
+    fn __len__(&self, py: Python<'_>) -> usize {
+        let guard = self.holder_ref().shared.read_gil(py);
+        guard
+            .doc()
+            .content_child_count(NodeId::new(self.node_id.get()))
     }
 
-    /// The element's tag in Clark `{uri}local` notation.
-    ///
-    /// This is the single hottest getter in the etree layer (read once per node
-    /// on every whole-tree walk), so the element case is a single native call
-    /// returning the Clark string directly, with no Python frame and no
-    /// intermediate `QName`. Comment and processing-instruction nodes return the
-    /// `Comment` / `ProcessingInstruction` factory (so `elem.tag is Comment`
-    /// identifies a comment, matching lxml); any other valid non-element kind
-    /// returns `None`.
+    /// Element tag in Clark `{uri}local` notation (or Comment/PI factory).
     #[getter(tag)]
     fn get_tag(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        // Element fast path: return the interned Clark string from the
-        // holder's tag table -- the same Py<PyString> for every element with
-        // this qualified name, so repeated .tag reads allocate nothing and
-        // equal tags compare by pointer identity first.
-        //
-        // The document mutex is held only while *reading* the name: a
-        // tag-table hit resolves under it too (short linear scan + incref, no
-        // Python-object allocation), but on a miss the
-        // name is copied out and the lock released before any Python string
-        // is created -- allocating can trigger GC/finalizers that re-enter
-        // this document, which must not happen with the lock held.
-        let missed: Option<(Option<String>, String)>;
+        let missed: Option<(u16, Option<String>, String)>;
         let mut non_element_kind = 0u8;
+        let h_ref = self.holder_ref();
         {
-            let id = NodeId::new(self.node_id);
-            let guard = self
-                .doc
-                .lock()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            if let Some(e) = guard.doc().element(id) {
-                let ns = e.name.namespace_uri.as_deref();
-                let local = &e.name.local_name;
-                if let Ok(holder) = self.holder.bind(py).cast::<DocHolderBase>() {
-                    if let Some(s) = holder.borrow().lookup_tag(py, ns, local)? {
-                        return Ok(s.into_any());
-                    }
+            let id = NodeId::new(self.node_id.get());
+            let guard = h_ref.shared.read_gil(py);
+            let doc = guard.doc();
+            if let Some((ns_id, ns, local)) = doc.element_ns_id_and_local(id) {
+                if let Some(s) = h_ref.lookup_tag_fast(py, ns_id, ns, local) {
+                    return Ok(s.into_any());
                 }
-                missed = Some((ns.map(str::to_owned), local.to_string()));
+                missed = Some((ns_id, ns.map(str::to_owned), local.to_string()));
             } else {
-                non_element_kind = match guard.doc().node_kind(id) {
-                    Some(NodeKind::Comment(_)) => 1,
-                    Some(NodeKind::ProcessingInstruction(_)) => 2,
+                non_element_kind = match doc.node_kind_tag_of(id) {
+                    Some(NodeKindTag::Comment) => 1,
+                    Some(NodeKindTag::ProcessingInstruction) => 2,
                     None => 3,
                     _ => 0,
                 };
                 missed = None;
             }
         }
-        // Tag-table miss (or unusual holder): the lock is released, so it is
-        // now safe to allocate Python objects.
-        if let Some((ns, local)) = missed {
-            if let Ok(holder) = self.holder.bind(py).cast::<DocHolderBase>() {
-                let interned = DocHolderBase::intern_tag(holder, py, ns.as_deref(), &local)?;
-                return Ok(interned.into_any());
-            }
-            // Unusual holder (not a _DocHolder): fall back to building the
-            // Clark string fresh, preserving old behaviour.
-            let clark = match ns {
-                Some(ns) => format!("{{{}}}{}", ns, local),
-                None => local,
-            };
-            return Ok(clark.into_pyobject(py)?.into_any().unbind());
+        if let Some((ns_id, ns, local)) = missed {
+            let interned = h_ref.intern_tag_fast(py, ns_id, ns.as_deref(), &local)?;
+            return Ok(interned.into_any());
         }
         match non_element_kind {
             1 => registered_factory(py, &COMMENT_FACTORY),
@@ -2077,77 +1841,106 @@ impl ElementBase {
         }
     }
 
-    /// Rename the element, keeping its namespace declared/in scope.
-    ///
-    /// The namespace-finalisation logic (reuse an in-scope binding for the new
-    /// URI, else declare/generate a prefix) is cold and intricate, so it is left
-    /// in Python: this setter forwards the live element and the new value to the
-    /// registered `_set_element_tag` callback.
     #[setter(tag)]
     fn set_tag(slf: Bound<'_, Self>, value: Bound<'_, PyAny>) -> PyResult<()> {
         call_setter(&SET_TAG_CB, slf, value)
     }
 
-    /// The text directly inside this element, before its first child, or `None`.
-    ///
-    /// For comment / processing-instruction nodes this is the comment / PI body
-    /// instead, matching lxml. For elements it is the leading Text/CDATA run (see
-    /// `Node.leading_text_run`).
+    /// Leading text/CDATA run (or Comment/PI body), single-lock zero-materialization.
     #[getter(text)]
-    fn get_text(&self) -> PyResult<Option<String>> {
-        let node_ref = self.node_handle();
-        match node_ref.kind()?.as_str() {
-            "comment" => node_ref.comment_text(),
-            "processing_instruction" => node_ref.pi_data(),
-            _ => node_ref.leading_text_run(),
+    fn get_text(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let guard = self.holder_ref().shared.read_gil(py);
+        let doc = guard.doc();
+        let id = NodeId::new(self.node_id.get());
+        match doc.node_kind_tag_of(id) {
+            Some(NodeKindTag::Element) => {
+                let Some(fc) = doc.first_child(id) else {
+                    return Ok(py.None());
+                };
+                let Some(first_str) = doc.text_content(fc) else {
+                    return Ok(py.None());
+                };
+                let next = doc.next_sibling(fc);
+                if next.is_none() || next.and_then(|n| doc.text_content(n)).is_none() {
+                    return Ok(PyString::new(py, first_str).into_any().unbind());
+                }
+                let mut combined = String::from(first_str);
+                let mut cur = next;
+                while let Some(cid) = cur {
+                    match doc.text_content(cid) {
+                        Some(s) => {
+                            combined.push_str(s);
+                            cur = doc.next_sibling(cid);
+                        }
+                        None => break,
+                    }
+                }
+                Ok(PyString::new(py, &combined).into_any().unbind())
+            }
+            Some(NodeKindTag::Comment) => match doc.comment_text(id) {
+                Some(s) => Ok(PyString::new(py, s).into_any().unbind()),
+                None => Ok(py.None()),
+            },
+            Some(NodeKindTag::ProcessingInstruction) => match doc.pi_parts(id).and_then(|(_, d)| d)
+            {
+                Some(s) => Ok(PyString::new(py, s).into_any().unbind()),
+                None => Ok(py.None()),
+            },
+            _ => Ok(py.None()),
         }
     }
 
-    /// Set leading text (or the comment/PI body), replacing the existing run.
-    /// The mutation logic is cold and intricate, so it stays in Python.
     #[setter(text)]
     fn set_text(slf: Bound<'_, Self>, value: Bound<'_, PyAny>) -> PyResult<()> {
         call_setter(&SET_TEXT_CB, slf, value)
     }
 
-    /// The text following this element's end tag, before the next sibling, or
-    /// `None` -- the trailing Text/CDATA run (see `Node.tail_text_run`).
+    /// Trailing text/CDATA run, single-lock zero-materialization.
     #[getter(tail)]
-    fn get_tail(&self) -> PyResult<Option<String>> {
-        self.node_handle().tail_text_run()
+    fn get_tail(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let guard = self.holder_ref().shared.read_gil(py);
+        let doc = guard.doc();
+        let id = NodeId::new(self.node_id.get());
+        let Some(first_sib) = doc.next_sibling(id) else {
+            return Ok(py.None());
+        };
+        let Some(first_str) = doc.text_content(first_sib) else {
+            return Ok(py.None());
+        };
+        let next = doc.next_sibling(first_sib);
+        if next.is_none() || next.and_then(|n| doc.text_content(n)).is_none() {
+            return Ok(PyString::new(py, first_str).into_any().unbind());
+        }
+        let mut combined = String::from(first_str);
+        let mut cur = next;
+        while let Some(sid) = cur {
+            match doc.text_content(sid) {
+                Some(s) => {
+                    combined.push_str(s);
+                    cur = doc.next_sibling(sid);
+                }
+                None => break,
+            }
+        }
+        Ok(PyString::new(py, &combined).into_any().unbind())
     }
 
-    /// Set trailing text, replacing the existing run. Cold; stays in Python.
     #[setter(tail)]
     fn set_tail(slf: Bound<'_, Self>, value: Bound<'_, PyAny>) -> PyResult<()> {
         call_setter(&SET_TAIL_CB, slf, value)
     }
 
-    /// Remove all children, attributes and text from this element.
-    ///
-    /// Mirrors lxml's `clear(keep_tail=False)` shape. Detached children remain
-    /// valid with their existing payloads so held references can be reused or
-    /// reattached elsewhere. This unlinks nodes but does not reclaim detached
-    /// subtree payload memory; that stays owned by the backing document until
-    /// the document is dropped or an internal cleanup path explicitly scrubs it.
+    /// Remove all subelements, attributes, and text (and optionally tail) from this element.
     #[pyo3(signature = (*, keep_tail=false))]
-    fn clear(slf: &Bound<'_, Self>, keep_tail: bool) -> PyResult<()> {
-        let (doc, id) = {
-            let cell = slf.borrow();
-            (Arc::clone(&cell.doc), NodeId::new(cell.node_id))
-        };
-        let mut guard = doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn clear(&self, py: Python<'_>, keep_tail: bool) -> PyResult<()> {
+        let doc = self.shared_doc();
+        let id = NodeId::new(self.node_id.get());
+        let mut guard = doc.write_gil(py);
         guard.with_doc_mut(|_input, doc| clear_element_contents(doc, id, keep_tail));
         Ok(())
     }
 
     /// Return an attribute value by etree key, or `default` when absent.
-    ///
-    /// This is the hot lxml-compatible `_Element.get()` path. It parses Clark
-    /// notation / QName-like objects natively and treats a plain name as an
-    /// exact no-namespace lookup.
     #[pyo3(signature = (key, default=None))]
     fn get(
         &self,
@@ -2155,116 +1948,133 @@ impl ElementBase {
         key: Bound<'_, PyAny>,
         default: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let (ns, local) = split_etree_key_py(&key)?;
-        let value = {
-            let guard = self
-                .doc
-                .lock()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            guard
+        if let Ok(key_str) = key.cast::<PyString>() {
+            let s = pystr_as_str(py, key_str)?;
+            let (ns, local) =
+                validate_key_borrowed(s, validate_ncname, check_xml_string_compatible)?;
+            let guard = self.holder_ref().shared.read_gil(py);
+            return match guard
                 .doc()
-                .element(NodeId::new(self.node_id))
-                .and_then(|el| {
-                    el.attributes
-                        .iter()
-                        .find(|a| {
-                            a.name.local_name.as_ref() == local
-                                && a.name.namespace_uri.as_deref() == ns.as_deref()
-                        })
-                        .map(|a| a.value.to_string())
-                })
-        };
-        match value {
-            Some(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
+                .get_attribute_exact(NodeId::new(self.node_id.get()), ns, local)
+            {
+                Some(v) => Ok(PyString::new(py, v).into_any().unbind()),
+                None => Ok(default.unwrap_or_else(|| py.None())),
+            };
+        }
+        let (ns, local) = split_etree_key_py(&key)?;
+        let guard = self.holder_ref().shared.read_gil(py);
+        match guard.doc().get_attribute_exact(
+            NodeId::new(self.node_id.get()),
+            ns.as_deref(),
+            &local,
+        ) {
+            Some(v) => Ok(PyString::new(py, v).into_any().unbind()),
             None => Ok(default.unwrap_or_else(|| py.None())),
         }
     }
 
     /// Return attribute names in document order, in Clark notation.
-    fn keys(&self) -> PyResult<Vec<String>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        Ok(guard
+    fn keys(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        let guard = self.holder_ref().shared.read_gil(py);
+        let list = PyList::empty(py);
+        let mut buf = String::new();
+        guard
             .doc()
-            .element(NodeId::new(self.node_id))
-            .map(|el| {
-                el.attributes
-                    .iter()
-                    .map(|a| clark_from_uqname(&a.name))
-                    .collect()
-            })
-            .unwrap_or_default())
+            .for_each_attribute(NodeId::new(self.node_id.get()), |ns, local, _| {
+                let s = match ns {
+                    Some(uri) if !uri.is_empty() => {
+                        buf.clear();
+                        buf.push('{');
+                        buf.push_str(uri);
+                        buf.push('}');
+                        buf.push_str(local);
+                        PyString::new(py, &buf)
+                    }
+                    _ => PyString::new(py, local),
+                };
+                let _ = list.append(s);
+            });
+        Ok(list.unbind())
     }
 
     /// Return attribute values in document order.
-    fn values(&self) -> PyResult<Vec<String>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        Ok(guard
+    fn values(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        let guard = self.holder_ref().shared.read_gil(py);
+        let list = PyList::empty(py);
+        guard
             .doc()
-            .element(NodeId::new(self.node_id))
-            .map(|el| el.attributes.iter().map(|a| a.value.to_string()).collect())
-            .unwrap_or_default())
+            .for_each_attribute(NodeId::new(self.node_id.get()), |_, _, val| {
+                let _ = list.append(PyString::new(py, val));
+            });
+        Ok(list.unbind())
     }
 
     /// Return `(name, value)` attribute pairs in document order.
-    fn items(&self) -> PyResult<Vec<(String, String)>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        Ok(guard
+    fn items(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        let guard = self.holder_ref().shared.read_gil(py);
+        let list = PyList::empty(py);
+        let mut buf = String::new();
+        guard
             .doc()
-            .element(NodeId::new(self.node_id))
-            .map(|el| {
-                el.attributes
-                    .iter()
-                    .map(|a| (clark_from_uqname(&a.name), a.value.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default())
+            .for_each_attribute(NodeId::new(self.node_id.get()), |ns, local, val| {
+                let k = match ns {
+                    Some(uri) if !uri.is_empty() => {
+                        buf.clear();
+                        buf.push('{');
+                        buf.push_str(uri);
+                        buf.push('}');
+                        buf.push_str(local);
+                        PyString::new(py, &buf)
+                    }
+                    _ => PyString::new(py, local),
+                };
+                let v = PyString::new(py, val);
+                if let Ok(pair) = PyTuple::new(py, [k.as_any(), v.as_any()]) {
+                    let _ = list.append(pair);
+                }
+            });
+        Ok(list.unbind())
     }
 
-    /// Count nodes matching `Element.iter(tag)` semantics without creating
-    /// Python proxies for each match.
+    /// Count this element and all descendants matching `tag` natively in Rust
+    /// without allocating Python element proxies.
     #[pyo3(signature = (tag=None))]
     fn fast_count(&self, py: Python<'_>, tag: Option<Bound<'_, PyAny>>) -> PyResult<usize> {
         let filter = desc_filter_from_py_tag(tag.as_ref())?;
-        let doc = Arc::clone(&self.doc);
-        let start = NodeId::new(self.node_id);
-        py.detach(move || {
-            let guard = doc.lock().map_err(|e| e.to_string())?;
-            let mut stack = vec![start];
-            let mut count = 0usize;
-            while advance_desc_walk(guard.doc(), &mut stack, &filter).is_some() {
-                count += 1;
-            }
-            Ok::<_, String>(count)
-        })
-        .map_err(PyRuntimeError::new_err)
+        let shared = self.shared_doc();
+        let start = NodeId::new(self.node_id.get());
+        let detached = DocLock::enter_detached(&shared, py);
+        Ok(py.detach(move || {
+            let guard = detached.read();
+            let (mode, ns, local) = filter.as_scan_args();
+            guard
+                .doc()
+                .count_descendants_matching(start, mode, ns, local)
+        }))
     }
 
-    /// Return whether any node matches `Element.iter(tag)` semantics without
-    /// scanning the rest of the subtree after the first match.
+    /// Return `True` if this element or any descendant matches `tag`, stopping
+    /// at the first match without allocating Python element proxies.
     #[pyo3(signature = (tag=None))]
     fn fast_has(&self, py: Python<'_>, tag: Option<Bound<'_, PyAny>>) -> PyResult<bool> {
         let filter = desc_filter_from_py_tag(tag.as_ref())?;
-        let doc = Arc::clone(&self.doc);
-        let start = NodeId::new(self.node_id);
-        py.detach(move || {
-            let guard = doc.lock().map_err(|e| e.to_string())?;
-            let mut stack = vec![start];
-            Ok::<_, String>(advance_desc_walk(guard.doc(), &mut stack, &filter).is_some())
-        })
-        .map_err(PyRuntimeError::new_err)
+        let shared = self.shared_doc();
+        let start = NodeId::new(self.node_id.get());
+        let detached = DocLock::enter_detached(&shared, py);
+        Ok(py.detach(move || {
+            let guard = detached.read();
+            let (mode, ns, local) = filter.as_scan_args();
+            let mut one = Vec::with_capacity(1);
+            guard
+                .doc()
+                .scan_descendants_matching(start, mode, ns, local, 1, &mut one);
+            !one.is_empty()
+        }))
     }
 
-    /// Sum an integer attribute over matching elements without materialising
-    /// each matching element as a Python proxy.
+    /// Sum integer values of attribute `key` across matching elements in this
+    /// subtree natively in Rust. Missing attributes are skipped; non-integer
+    /// values raise `ValueError`.
     #[pyo3(signature = (key, tag=None))]
     fn fast_sum_int_attr(
         &self,
@@ -2274,19 +2084,18 @@ impl ElementBase {
     ) -> PyResult<i64> {
         let (attr_ns, attr_local) = split_etree_key_py(&key)?;
         let filter = desc_filter_from_py_tag(tag.as_ref())?;
-        let doc = Arc::clone(&self.doc);
-        let start = NodeId::new(self.node_id);
+        let shared = self.shared_doc();
+        let start = NodeId::new(self.node_id.get());
+        let detached = DocLock::enter_detached(&shared, py);
         py.detach(move || {
-            let guard = doc
-                .lock()
-                .map_err(|e| BulkScanError::Runtime(e.to_string()))?;
+            let guard = detached.read();
             sum_int_attr_detached(guard.doc(), start, &filter, attr_ns.as_deref(), &attr_local)
         })
         .map_err(BulkScanError::into_pyerr)
     }
 
-    /// Collect attribute values from matching elements without materialising
-    /// each matching element as a Python proxy.
+    /// Collect values of attribute `key` from matching elements in document order
+    /// natively in Rust, skipping elements that lack the attribute.
     #[pyo3(signature = (key, tag=None))]
     fn fast_collect_attr(
         &self,
@@ -2296,26 +2105,17 @@ impl ElementBase {
     ) -> PyResult<Vec<String>> {
         let (attr_ns, attr_local) = split_etree_key_py(&key)?;
         let filter = desc_filter_from_py_tag(tag.as_ref())?;
-        let doc = Arc::clone(&self.doc);
-        let start = NodeId::new(self.node_id);
-        py.detach(move || {
-            let guard = doc.lock().map_err(|e| e.to_string())?;
-            Ok::<_, String>(collect_attr_detached(
-                guard.doc(),
-                start,
-                &filter,
-                attr_ns.as_deref(),
-                &attr_local,
-            ))
-        })
-        .map_err(PyRuntimeError::new_err)
+        let shared = self.shared_doc();
+        let start = NodeId::new(self.node_id.get());
+        let detached = DocLock::enter_detached(&shared, py);
+        Ok(py.detach(move || {
+            let guard = detached.read();
+            collect_attr_detached(guard.doc(), start, &filter, attr_ns.as_deref(), &attr_local)
+        }))
     }
 
-    /// Collect the stripped `.text` of every `iter(tag)` match without
-    /// materialising a Python proxy per node: an element's leading text run, a
-    /// comment's content, or a processing instruction's data (so `tag=None`
-    /// covers comments and PIs like `Element.iter()` does). Matches with no
-    /// text are skipped.
+    /// Collect stripped leading `.text` values from matching nodes in document
+    /// order natively in Rust, skipping nodes without text.
     #[pyo3(signature = (tag=None))]
     fn fast_collect_text(
         &self,
@@ -2323,22 +2123,18 @@ impl ElementBase {
         tag: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Vec<String>> {
         let filter = desc_filter_from_py_tag(tag.as_ref())?;
-        let doc = Arc::clone(&self.doc);
-        let start = NodeId::new(self.node_id);
-        py.detach(move || {
-            let guard = doc.lock().map_err(|e| e.to_string())?;
-            Ok::<_, String>(collect_text_detached(guard.doc(), start, &filter))
-        })
-        .map_err(PyRuntimeError::new_err)
+        let shared = self.shared_doc();
+        let start = NodeId::new(self.node_id.get());
+        let detached = DocLock::enter_detached(&shared, py);
+        Ok(py.detach(move || {
+            let guard = detached.read();
+            collect_text_detached(guard.doc(), start, &filter)
+        }))
     }
 
-    /// Collect `(attribute_value, descendant_text_values)` groups without
-    /// materialising the group/item/value elements as Python proxies.
-    ///
-    /// This is a general native shape for pyFF's hot SAML EntityAttributes loop:
-    /// for each `group_tag` descendant, find `item_tag` descendants, read
-    /// `key` from each item, then collect stripped leading text from
-    /// `value_tag` descendants of that item.
+    /// Collect `(key_attr_or_None, [stripped_value_texts])` tuples for fixed
+    /// `group_tag -> item_tag[@key] -> value_tag` hierarchies (such as SAML
+    /// `EntityAttributes`) in a single native pass.
     #[pyo3(signature = (group_tag, item_tag, key, value_tag))]
     fn fast_collect_grouped_text(
         &self,
@@ -2352,11 +2148,12 @@ impl ElementBase {
         let item_filter = desc_filter_from_py_tag(Some(&item_tag))?;
         let value_filter = desc_filter_from_py_tag(Some(&value_tag))?;
         let (attr_ns, attr_local) = split_etree_key_py(&key)?;
-        let doc = Arc::clone(&self.doc);
-        let start = NodeId::new(self.node_id);
-        py.detach(move || {
-            let guard = doc.lock().map_err(|e| e.to_string())?;
-            Ok::<_, String>(collect_grouped_text_detached(
+        let shared = self.shared_doc();
+        let start = NodeId::new(self.node_id.get());
+        let detached = DocLock::enter_detached(&shared, py);
+        Ok(py.detach(move || {
+            let guard = detached.read();
+            collect_grouped_text_detached(
                 guard.doc(),
                 start,
                 &group_filter,
@@ -2364,362 +2161,1045 @@ impl ElementBase {
                 attr_ns.as_deref(),
                 &attr_local,
                 &value_filter,
-            ))
-        })
-        .map_err(PyRuntimeError::new_err)
+            )
+        }))
     }
 
     /// Mapping of in-scope prefixes to URIs (None key = default namespace).
-    ///
-    /// The ancestor walk and declaration collection run natively in a single lock
-    /// (`Node.nsmap`), returning pairs outermost-first; building the dict here in
-    /// Rust keeps the inner (later) binding per prefix, matching lxml, and avoids
-    /// the Python property frame plus the `dict(...)` call.
     #[getter(nsmap)]
     fn get_nsmap(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let pairs = self.node_handle().nsmap()?;
-        let d = PyDict::new(py);
-        for (prefix, uri) in pairs {
-            d.set_item(prefix, uri)?;
+        let h_ref = self.holder_ref();
+        let guard = h_ref.shared.read_gil(py);
+        let doc = guard.doc();
+        let mut_gen = guard.mut_gen;
+        let id = NodeId::new(self.node_id.get());
+
+        if doc.node_kind_tag_of(id) != Some(NodeKindTag::Element) {
+            return Ok(PyDict::new(py).unbind());
         }
-        Ok(d.unbind())
+
+        let parent_el = doc
+            .parent(id)
+            .filter(|&p| doc.node_kind_tag_of(p) == Some(NodeKindTag::Element));
+        let has_own = doc.has_own_ns_decls(id);
+
+        if let Some(pid) = parent_el {
+            let cached = unsafe {
+                let st = &*h_ref.state.get();
+                if st.nsmap_cache_gen == mut_gen && st.nsmap_cache_node == Some(pid.index()) {
+                    st.nsmap_cache_dict.as_ref().map(|d| d.clone_ref(py))
+                } else {
+                    None
+                }
+            };
+            let base_dict = match cached {
+                Some(d) => d.bind(py).copy()?,
+                None => {
+                    let built = build_nsmap_dict(py, h_ref, doc, pid)?;
+                    let copy = built.copy()?;
+                    unsafe {
+                        let st = &mut *h_ref.state.get();
+                        st.nsmap_cache_node = Some(pid.index());
+                        st.nsmap_cache_gen = mut_gen;
+                        st.nsmap_cache_dict = Some(built.unbind());
+                    }
+                    copy
+                }
+            };
+            if has_own {
+                apply_own_ns_decls(py, h_ref, doc, id, &base_dict)?;
+            }
+            return Ok(base_dict.unbind());
+        }
+
+        unsafe {
+            let st = &*h_ref.state.get();
+            if st.nsmap_cache_gen == mut_gen && st.nsmap_cache_node == Some(id.index()) {
+                if let Some(ref d) = st.nsmap_cache_dict {
+                    return Ok(d.bind(py).copy()?.unbind());
+                }
+            }
+        }
+        let built = build_nsmap_dict(py, h_ref, doc, id)?;
+        let copy = built.copy()?;
+        unsafe {
+            let st = &mut *h_ref.state.get();
+            st.nsmap_cache_node = Some(id.index());
+            st.nsmap_cache_gen = mut_gen;
+            st.nsmap_cache_dict = Some(built.unbind());
+        }
+        Ok(copy.unbind())
     }
 
     /// The namespace prefix of this element's tag, or None.
     #[getter(prefix)]
-    fn get_prefix(&self) -> PyResult<Option<String>> {
-        let q = self.node_handle().tag()?;
-        Ok(q.and_then(|qn| qn.prefix().map(|s| s.to_string())))
+    fn get_prefix(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let guard = self.holder_ref().shared.read_gil(py);
+        match guard
+            .doc()
+            .element_qname_parts(NodeId::new(self.node_id.get()))
+            .and_then(|(_, pfx, _)| pfx)
+        {
+            Some(p) => Ok(PyString::new(py, p).into_any().unbind()),
+            None => Ok(py.None()),
+        }
     }
 
     /// The 1-based source line of this element, or None for built nodes.
     #[getter(sourceline)]
-    fn get_sourceline(&self) -> PyResult<Option<usize>> {
-        match self.node_handle().line() {
-            Ok(0) => Ok(None),
-            Ok(n) => Ok(Some(n)),
-            Err(_) => Ok(None),
+    fn get_sourceline(&self, py: Python<'_>) -> PyResult<Option<usize>> {
+        let guard = self.holder_ref().shared.read_gil(py);
+        let id = NodeId::new(self.node_id.get());
+        let byte_pos = match guard.doc().node_range(id) {
+            Some(r) => r.start,
+            None => return Ok(Some(1)),
+        };
+        if guard.input().is_empty() || byte_pos == 0 {
+            return Ok(Some(1));
         }
+        let line = guard.input().as_bytes()[..byte_pos]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+            + 1;
+        Ok(Some(line))
     }
 
-    /// Native backing of `_Element.iter`: a pre-order descendant iterator
-    /// (including self) that yields identity-stable proxies straight from the
-    /// holder's cache. `tag` follows lxml semantics (`None` = everything,
-    /// `"*"` = elements only, Clark string / bare name = matching elements);
-    /// QName normalisation stays in the Python wrapper.
-    fn _iter_proxies(
-        &self,
-        py: Python<'_>,
-        tag: Option<&str>,
-    ) -> PyResult<ProxyDescendantIterator> {
-        let holder: Py<DocHolderBase> = self
-            .holder
-            .bind(py)
-            .cast::<DocHolderBase>()?
-            .clone()
-            .unbind();
-        Ok(ProxyDescendantIterator {
-            holder,
-            doc: Arc::clone(&self.doc),
-            stack: vec![NodeId::new(self.node_id)],
-            filter: DescFilter::parse(tag),
-            buffer: Vec::new(),
-            buffer_index: 0,
-        })
+    #[getter(base)]
+    fn get_base(&self, py: Python<'_>) -> Py<PyAny> {
+        py.None()
     }
 
-    /// The parent element proxy, or None at the tree root -- etree
-    /// `getparent()`, fully native (one lock for the parent lookup, then the
-    /// proxy cache).
-    fn getparent(slf: &Bound<'_, Self>) -> PyResult<Option<Py<PyAny>>> {
-        let py = slf.py();
-        let (holder, parent_id) = {
-            let cell = slf.borrow();
-            let id = NodeId::new(cell.node_id);
-            let guard = cell
-                .doc
-                .lock()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            let pid = match guard.doc().parent(id) {
-                // The document node is not an element; its children are roots.
-                Some(p) if !matches!(guard.doc().node_kind(p), Some(NodeKind::Document)) => Some(p),
+    /// Native `_Element.iter(tag=None)` -- zero-alloc filter on PyString,
+    /// flat compact scan, adaptive batching (`1 -> 16 -> 128`).
+    #[pyo3(signature = (tag=None))]
+    fn iter(&self, py: Python<'_>, tag: Option<Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        let (mode, tag_obj, ns_end, local_start, owned_ns, owned_local) =
+            parse_iter_tag(py, tag.as_ref())?;
+        let nid = self.node_id.get();
+        let (use_compact, compact_pos, compact_end, compact_ns_id, mut_gen) = {
+            let guard = self.holder_ref().shared.read_gil(py);
+            let doc = guard.doc();
+            let id = NodeId::new(nid);
+            if let Some((start, end)) = doc.compact_subtree_range(id) {
+                if mode == 2 {
+                    let ns_str: Option<&str> = match &tag_obj {
+                        Some(obj) => {
+                            let s = pystr_as_str(py, obj.bind(py))?;
+                            if ns_end > 0 {
+                                Some(&s[1..ns_end])
+                            } else {
+                                None
+                            }
+                        }
+                        None => owned_ns.as_deref(),
+                    };
+                    let ns_id = match ns_str {
+                        None => COMPACT_NS_NONE,
+                        Some(uri) => match doc.resolve_namespace_id(uri) {
+                            Some(id) => id,
+                            None => {
+                                return empty_iter(py);
+                            }
+                        },
+                    };
+                    (true, start, end, ns_id, guard.mut_gen)
+                } else {
+                    (true, start, end, COMPACT_NS_NONE, guard.mut_gen)
+                }
+            } else {
+                (false, 0, 0, COMPACT_NS_NONE, guard.mut_gen)
+            }
+        };
+        let stack = if use_compact {
+            Vec::new()
+        } else {
+            vec![NodeId::new(nid)]
+        };
+        let it = Py::new(
+            py,
+            ProxyDescendantIterator {
+                holder: self.holder_py().clone_ref(py),
+                mode,
+                tag_obj,
+                ns_end,
+                local_start,
+                owned_ns,
+                owned_local,
+                state: UnsafeCell::new(DescIterState {
+                    root_id: NodeId::new(nid),
+                    use_compact,
+                    compact_pos,
+                    compact_end,
+                    compact_ns_id,
+                    mut_gen,
+                    stack,
+                    buffer: Vec::new(),
+                    buffer_index: 0,
+                    batch_limit: 1,
+                }),
+            },
+        )?;
+        Ok(it.into_any())
+    }
+
+    /// Alias kept for internal compatibility.
+    fn _iter_proxies(&self, py: Python<'_>, tag: Option<Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        self.iter(py, tag)
+    }
+
+    fn getparent(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        let h_py = self.holder_py();
+        let parent_id = {
+            let guard = h_py.get().shared.read_gil(py);
+            let doc = guard.doc();
+            match doc.parent(NodeId::new(self.node_id.get())) {
+                Some(p) if doc.node_kind_tag_of(p) != Some(NodeKindTag::Document) => Some(p),
                 _ => None,
-            };
-            drop(guard);
-            (cell.holder.clone_ref(py), pid)
+            }
         };
         match parent_id {
-            Some(pid) => {
-                let holder = holder.bind(py).cast::<DocHolderBase>()?.clone();
-                Ok(Some(DocHolderBase::proxy_for_id(
-                    &holder,
-                    pid.index(),
-                    None,
-                )?))
-            }
+            Some(pid) => Ok(Some(DocHolderBase::proxy_for_id(
+                h_py.bind(py),
+                pid.index(),
+            )?)),
             None => Ok(None),
         }
     }
 
-    /// Return the next sibling content node (skipping text/CDATA), or None.
-    fn getnext(slf: &Bound<'_, Self>) -> PyResult<Option<Py<PyAny>>> {
-        ElementBase::sibling_proxy(slf, true)
+    fn getnext(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.sibling_proxy(py, true)
     }
 
-    /// Return the previous sibling content node (skipping text/CDATA), or None.
-    fn getprevious(slf: &Bound<'_, Self>) -> PyResult<Option<Py<PyAny>>> {
-        ElementBase::sibling_proxy(slf, false)
+    fn getprevious(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.sibling_proxy(py, false)
     }
 
-    /// Native backing of `_Element.__iter__`: a lazy content-child iterator
-    /// yielding identity-stable proxies one sibling hop at a time, so
-    /// early-termination patterns (`next(iter(el))`) never pay for the whole
-    /// child list. Callers that want the materialised list (indexing, full
-    /// slices) use `_children_proxies` below instead.
-    fn _iter_children(&self, py: Python<'_>) -> PyResult<ProxyChildIterator> {
-        let holder: Py<DocHolderBase> = self
-            .holder
-            .bind(py)
-            .cast::<DocHolderBase>()?
-            .clone()
-            .unbind();
+    /// Native `__iter__`: returns singleton `EMPTY_ITER` for leaf elements
+    /// (zero allocations!), else a frozen freelist-pooled `ProxyChildIterator`.
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let first = {
-            let guard = self
-                .doc
-                .lock()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            guard.doc().first_child(NodeId::new(self.node_id))
+            let guard = self.holder_ref().shared.read_gil(py);
+            guard
+                .doc()
+                .first_content_child(NodeId::new(self.node_id.get()))
         };
-        Ok(ProxyChildIterator {
-            holder,
-            doc: Arc::clone(&self.doc),
-            next: first,
-        })
+        match first {
+            None => empty_iter(py),
+            Some(cid) => Ok(Py::new(
+                py,
+                ProxyChildIterator {
+                    holder: self.holder_py().clone_ref(py),
+                    next: Cell::new(Some(cid)),
+                },
+            )?
+            .into_any()),
+        }
     }
 
-    /// The element's content children (elements, comments, PIs -- the ones
-    /// lxml exposes as indexable children) as a list of cached proxies; backs
-    /// `_Element.__getitem__` for full slices. Collects the ids under one
-    /// lock, then materialises proxies through the cache.
-    fn _children_proxies(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
-        let (holder, ids) = {
-            let cell = slf.borrow();
-            let id = NodeId::new(cell.node_id);
-            let guard = cell
-                .doc
-                .lock()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn _iter_children(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.__iter__(py)
+    }
+
+    fn _children_proxies(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        let h_py = self.holder_py();
+        let ids = {
+            let guard = h_py.get().shared.read_gil(py);
             let mut ids = Vec::new();
-            let mut child = guard.doc().first_child(id);
-            while let Some(cid) = child {
-                match guard.doc().node_kind(cid) {
-                    Some(NodeKind::Element(_))
-                    | Some(NodeKind::Comment(_))
-                    | Some(NodeKind::ProcessingInstruction(_)) => ids.push(cid.index()),
-                    _ => {}
-                }
-                child = guard.doc().next_sibling(cid);
-            }
-            drop(guard);
-            (cell.holder.clone_ref(py), ids)
+            guard
+                .doc()
+                .content_children_ids(NodeId::new(self.node_id.get()), &mut ids);
+            ids
         };
-        let holder = holder.bind(py).cast::<DocHolderBase>()?.clone();
-        ids.into_iter()
-            .map(|nid| DocHolderBase::proxy_for_id(&holder, nid, None))
-            .collect()
+        let holder_bound = h_py.bind(py);
+        let list = PyList::empty(py);
+        for nid in ids {
+            let proxy = DocHolderBase::proxy_for_id(holder_bound, nid.index())?;
+            list.append(proxy)?;
+        }
+        Ok(list.unbind())
+    }
+
+    /// Native scalar & slice indexing (`el[i]`, `el[:]`, `el[a:b:c]`).
+    fn __getitem__(&self, py: Python<'_>, index: Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let h_py = self.holder_py();
+        if let Ok(slice) = index.cast::<PySlice>() {
+            let ids = {
+                let guard = h_py.get().shared.read_gil(py);
+                let mut ids = Vec::new();
+                guard
+                    .doc()
+                    .content_children_ids(NodeId::new(self.node_id.get()), &mut ids);
+                ids
+            };
+            let indices = slice.indices(ids.len() as isize)?;
+            let holder_bound = h_py.bind(py);
+            let list = PyList::empty(py);
+            let mut i = indices.start;
+            for _ in 0..indices.slicelength {
+                let proxy = DocHolderBase::proxy_for_id(holder_bound, ids[i as usize].index())?;
+                list.append(proxy)?;
+                i += indices.step;
+            }
+            return Ok(list.unbind().into_any());
+        }
+        let idx: isize = index.extract()?;
+        let found = {
+            let guard = h_py.get().shared.read_gil(py);
+            let doc = guard.doc();
+            let nid = NodeId::new(self.node_id.get());
+            if idx >= 0 {
+                let mut rem = idx as usize;
+                let mut cur = doc.first_content_child(nid);
+                while let Some(c) = cur {
+                    if rem == 0 {
+                        break;
+                    }
+                    rem -= 1;
+                    cur = doc.next_content_sibling(c);
+                }
+                cur
+            } else {
+                let mut ids = Vec::new();
+                doc.content_children_ids(nid, &mut ids);
+                let pos = ids.len() as isize + idx;
+                if pos >= 0 && (pos as usize) < ids.len() {
+                    Some(ids[pos as usize])
+                } else {
+                    None
+                }
+            }
+        };
+        match found {
+            Some(cid) => DocHolderBase::proxy_for_id(h_py.bind(py), cid.index()),
+            None => Err(PyIndexError::new_err("list index out of range")),
+        }
+    }
+
+    fn __contains__(&self, py: Python<'_>, element: Bound<'_, PyAny>) -> PyResult<bool> {
+        let Ok(other) = element.cast::<ElementBase>() else {
+            return Ok(false);
+        };
+        let other_ref = other.get();
+        if self.holder_py().as_ptr() != other_ref.holder_py().as_ptr() {
+            return Ok(false);
+        }
+        let guard = self.holder_ref().shared.read_gil(py);
+        Ok(guard.doc().parent(NodeId::new(other_ref.node_id.get()))
+            == Some(NodeId::new(self.node_id.get())))
+    }
+
+    /// Native `__copy__` / `__deepcopy__`: O(1) Copy-on-Write for standalone
+    /// compact roots, flat compact subtree clone otherwise!
+    fn __copy__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.clone_standalone(py)
+    }
+
+    #[pyo3(signature = (_memo=None))]
+    fn __deepcopy__(&self, py: Python<'_>, _memo: Option<Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        self.clone_standalone(py)
+    }
+
+    /// Native `append(element)`: compact-to-compact flat copy for cross-document
+    /// moves + O(1) `repoint_subtree` + skips dead-holder detach on COW temp clones!
+    fn append(&self, py: Python<'_>, element: Bound<'_, PyAny>) -> PyResult<()> {
+        let Ok(src_el) = element.cast::<ElementBase>() else {
+            let tname = element.get_type().name()?;
+            return Err(PyTypeError::new_err(format!(
+                "Argument must be an Element, got {}",
+                tname
+            )));
+        };
+        let src_ref = src_el.get();
+        let dst_holder = self.holder_py().clone_ref(py);
+        let dst_id = NodeId::new(self.node_id.get());
+        let src_holder = src_ref.holder_py().clone_ref(py);
+        let src_id = NodeId::new(src_ref.node_id.get());
+        let src_ptr = src_ref.self_ptr.get();
+
+        // Same-document move.
+        if dst_holder.as_ptr() == src_holder.as_ptr() {
+            let mut guard = dst_holder.get().shared.write_gil(py);
+            guard.with_doc_mut(|_input, doc| {
+                let mut tail = Vec::new();
+                let mut sib = doc.next_sibling(src_id);
+                while let Some(sid) = sib {
+                    if matches!(
+                        doc.node_kind_tag_of(sid),
+                        Some(NodeKindTag::Text | NodeKindTag::CData)
+                    ) {
+                        tail.push(sid);
+                        sib = doc.next_sibling(sid);
+                    } else {
+                        break;
+                    }
+                }
+                if doc.parent(src_id).is_some() {
+                    for &tid in &tail {
+                        doc.detach(tid);
+                    }
+                    doc.detach(src_id);
+                }
+                doc.append_child(dst_id, src_id);
+                let mut ref_id = src_id;
+                for tid in tail {
+                    doc.insert_after(dst_id, tid, ref_id);
+                    ref_id = tid;
+                }
+            });
+            return Ok(());
+        }
+
+        // Cross-document move: compact-to-compact import + append in one pass!
+        let src_shared = Arc::clone(&src_holder.get().shared);
+        let dst_shared = Arc::clone(&dst_holder.get().shared);
+
+        let (new_id, had_parent, src_tail_ids) = {
+            let (src_guard, mut dst_guard) =
+                lock_src_read_dst_write_gil(py, &src_shared, &dst_shared);
+            let sdoc = src_guard.doc();
+            let had_parent = sdoc.parent(src_id).is_some();
+            let mut tail_ids = Vec::new();
+            let mut sib = sdoc.next_sibling(src_id);
+            while let Some(sid) = sib {
+                if matches!(
+                    sdoc.node_kind_tag_of(sid),
+                    Some(NodeKindTag::Text | NodeKindTag::CData)
+                ) {
+                    tail_ids.push(sid);
+                    sib = sdoc.next_sibling(sid);
+                } else {
+                    break;
+                }
+            }
+            let new_id = dst_guard
+                .with_doc_mut(|_input, ddoc| {
+                    let nid = ddoc.import_subtree_with_ns(sdoc, src_id, true, Some(dst_id))?;
+                    let mut ref_id = nid;
+                    for &tid in &tail_ids {
+                        if let Some(ntid) = ddoc.import_subtree(sdoc, tid) {
+                            ddoc.insert_after(dst_id, ntid, ref_id);
+                            ref_id = ntid;
+                        }
+                    }
+                    Some(nid)
+                })
+                .ok_or_else(|| {
+                    PyValueError::new_err(
+                        "cannot import this node (document root or attribute node)",
+                    )
+                })?;
+            (new_id, had_parent, tail_ids)
+        };
+
+        // O(1) repoint fast path when `src_el` is the ONLY live proxy in `src_holder`
+        // (ALWAYS true for `agg.append(copy.deepcopy(e))`!).
+        let did_fast_repoint = unsafe {
+            let src_st = &mut *src_holder.get().state.get();
+            if src_st.live_count == 1
+                && src_st.proxies.get(src_id.index()).copied() == Some(src_ptr)
+            {
+                src_st.proxies[src_id.index()] = std::ptr::null_mut();
+                src_st.live_count = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if did_fast_repoint {
+            unsafe {
+                src_ref.set_holder_py(dst_holder.clone_ref(py));
+            }
+            src_ref.node_id.set(new_id.index());
+            unsafe {
+                (*dst_holder.get().state.get()).insert_proxy_ptr(new_id.index(), src_ptr);
+            }
+        } else {
+            DocHolderBase::repoint_subtree_ids(
+                src_holder.bind(py),
+                dst_holder.bind(py),
+                src_id,
+                new_id,
+            )?;
+        }
+
+        // Only detach from `src_shared` if `src_id` had a parent AND someone
+        // else still holds a reference to `src_holder` or `src_holder.doc`.
+        // For `agg.append(copy.deepcopy(e))`, `src_holder` has refcnt == 1 and
+        // is dropped immediately, so skipping detach avoids triggering COW!
+        if had_parent {
+            let holder_dying = did_fast_repoint
+                && unsafe {
+                    pyo3::ffi::Py_REFCNT(src_holder.as_ptr()) == 1
+                        && pyo3::ffi::Py_REFCNT(src_holder.get().doc.as_ptr()) == 1
+                };
+            if !holder_dying {
+                let mut src_guard = src_shared.write_gil(py);
+                src_guard.with_doc_mut(|_input, sdoc| {
+                    for tid in src_tail_ids {
+                        sdoc.detach(tid);
+                    }
+                    sdoc.detach(src_id);
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn extend(&self, py: Python<'_>, elements: Bound<'_, PyAny>) -> PyResult<()> {
+        for item in elements.try_iter()? {
+            self.append(py, item?)?;
+        }
+        Ok(())
+    }
+
+    /// Fast native `find` for common ElementPath queries, falling back to ElementPath.
+    #[pyo3(signature = (path, namespaces=None))]
+    fn find(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        path: &str,
+        namespaces: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        if namespaces.is_none() {
+            if let Some(fp) = parse_fast_element_path(path) {
+                let cell = slf.get();
+                let h_py = cell.holder_py();
+                let found = {
+                    let guard = h_py.get().shared.read_gil(py);
+                    let mut out = Vec::with_capacity(1);
+                    guard.doc().find_elements_by_tag_and_attr(
+                        NodeId::new(cell.node_id.get()),
+                        fp.descendants,
+                        fp.tag_wildcard,
+                        fp.tag_ns,
+                        fp.tag_local,
+                        fp.attr,
+                        1,
+                        &mut out,
+                    );
+                    out.into_iter().next()
+                };
+                return match found {
+                    Some(nid) => DocHolderBase::proxy_for_id(h_py.bind(py), nid.index()),
+                    None => Ok(py.None()),
+                };
+            }
+        }
+        let cb = &cold_methods(py)?.find;
+        cb.call1(py, (slf, path, namespaces))
+    }
+
+    /// Fast native `findall` for common ElementPath queries (zero proxies for non-matches!).
+    #[pyo3(signature = (path, namespaces=None))]
+    fn findall(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        path: &str,
+        namespaces: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        if namespaces.is_none() {
+            if let Some(fp) = parse_fast_element_path(path) {
+                let cell = slf.get();
+                let h_py = cell.holder_py();
+                let ids = {
+                    let guard = h_py.get().shared.read_gil(py);
+                    let mut out = Vec::new();
+                    guard.doc().find_elements_by_tag_and_attr(
+                        NodeId::new(cell.node_id.get()),
+                        fp.descendants,
+                        fp.tag_wildcard,
+                        fp.tag_ns,
+                        fp.tag_local,
+                        fp.attr,
+                        usize::MAX,
+                        &mut out,
+                    );
+                    out
+                };
+                let holder_bound = h_py.bind(py);
+                let list = PyList::empty(py);
+                for nid in ids {
+                    list.append(DocHolderBase::proxy_for_id(holder_bound, nid.index())?)?;
+                }
+                return Ok(list.unbind().into_any());
+            }
+        }
+        let cb = &cold_methods(py)?.findall;
+        cb.call1(py, (slf, path, namespaces))
+    }
+
+    /// Return the text of the first matching subelement, or `default` if none matches.
+    #[pyo3(signature = (path, default=None, namespaces=None))]
+    fn findtext(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        path: &str,
+        default: Option<Py<PyAny>>,
+        namespaces: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        if namespaces.is_none() {
+            if let Some(fp) = parse_fast_element_path(path) {
+                let cell = slf.get();
+                let guard = cell.holder_ref().shared.read_gil(py);
+                let doc = guard.doc();
+                let mut out = Vec::with_capacity(1);
+                doc.find_elements_by_tag_and_attr(
+                    NodeId::new(cell.node_id.get()),
+                    fp.descendants,
+                    fp.tag_wildcard,
+                    fp.tag_ns,
+                    fp.tag_local,
+                    fp.attr,
+                    1,
+                    &mut out,
+                );
+                return match out.into_iter().next() {
+                    Some(nid) => match leading_text_run_detached(doc, nid) {
+                        Some(s) => Ok(PyString::new(py, &s).into_any().unbind()),
+                        None => Ok(PyString::new(py, "").into_any().unbind()),
+                    },
+                    None => Ok(default.unwrap_or_else(|| py.None())),
+                };
+            }
+        }
+        let cb = &cold_methods(py)?.findtext;
+        cb.call1(py, (slf, path, default, namespaces))
+    }
+
+    /// Iterate over all matching subelements in document order.
+    #[pyo3(signature = (path, namespaces=None))]
+    fn iterfind(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        path: &str,
+        namespaces: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let cb = &cold_methods(py)?.iterfind;
+        cb.call1(py, (slf, path, namespaces))
+    }
+
+    // -- Cold methods forwarded to registered Python helpers ---------------
+
+    fn __repr__(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        cold_methods(py)?.repr.call1(py, (slf,))
+    }
+
+    /// Mutable mapping view over this element's attributes.
+    #[getter(attrib)]
+    fn get_attrib(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        cold_methods(py)?.attrib.call1(py, (slf,))
+    }
+
+    /// Set attribute `key` to `value` on this element.
+    fn set(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        key: Bound<'_, PyAny>,
+        value: Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        cold_methods(py)?.set.call1(py, (slf, key, value))
+    }
+
+    fn __setitem__(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        index: Bound<'_, PyAny>,
+        element: Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        cold_methods(py)?.setitem.call1(py, (slf, index, element))?;
+        Ok(())
+    }
+
+    fn __delitem__(slf: &Bound<'_, Self>, py: Python<'_>, index: Bound<'_, PyAny>) -> PyResult<()> {
+        cold_methods(py)?.delitem.call1(py, (slf, index))?;
+        Ok(())
+    }
+
+    /// Return the index of `child` among this element's content children.
+    #[pyo3(signature = (child, start=None, stop=None))]
+    fn index(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        child: Bound<'_, PyAny>,
+        start: Option<Bound<'_, PyAny>>,
+        stop: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        cold_methods(py)?.index.call1(py, (slf, child, start, stop))
+    }
+
+    /// Insert `element` at child position `index`.
+    fn insert(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        index: Bound<'_, PyAny>,
+        element: Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        cold_methods(py)?.insert.call1(py, (slf, index, element))
+    }
+
+    /// Remove `element` from this element's children.
+    fn remove(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        element: Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        cold_methods(py)?.remove.call1(py, (slf, element))
+    }
+
+    /// Replace `old_element` with `new_element` among this element's children.
+    fn replace(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        old_element: Bound<'_, PyAny>,
+        new_element: Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        cold_methods(py)?
+            .replace
+            .call1(py, (slf, old_element, new_element))
+    }
+
+    /// Insert `element` immediately after this element in its parent.
+    fn addnext(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        element: Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        cold_methods(py)?.addnext.call1(py, (slf, element))
+    }
+
+    /// Insert `element` immediately before this element in its parent.
+    fn addprevious(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        element: Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        cold_methods(py)?.addprevious.call1(py, (slf, element))
+    }
+
+    /// Create a new standalone element with the given tag, attributes, and `nsmap`.
+    #[pyo3(signature = (_tag, attrib=None, nsmap=None, **extra))]
+    fn makeelement(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        _tag: Bound<'_, PyAny>,
+        attrib: Option<Bound<'_, PyAny>>,
+        nsmap: Option<Bound<'_, PyAny>>,
+        extra: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        cold_methods(py)?
+            .makeelement
+            .call(py, (slf, _tag, attrib, nsmap), extra)
+    }
+
+    /// Iterate over following (or preceding) siblings matching `tag`.
+    #[pyo3(signature = (tag=None, preceding=false))]
+    fn itersiblings(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        tag: Option<Bound<'_, PyAny>>,
+        preceding: bool,
+    ) -> PyResult<Py<PyAny>> {
+        cold_methods(py)?
+            .itersiblings
+            .call1(py, (slf, tag, preceding))
+    }
+
+    /// Iterate over ancestor elements matching `tag` from parent up to root.
+    #[pyo3(signature = (tag=None))]
+    fn iterancestors(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        tag: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        cold_methods(py)?.iterancestors.call1(py, (slf, tag))
+    }
+
+    /// Iterate over descendant elements (excluding self) matching `tag`.
+    #[pyo3(signature = (tag=None))]
+    fn iterdescendants(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        tag: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        cold_methods(py)?.iterdescendants.call1(py, (slf, tag))
+    }
+
+    /// Iterate over all text segments in this subtree in document order.
+    fn itertext(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        cold_methods(py)?.itertext.call1(py, (slf,))
+    }
+
+    /// Return an `_ElementTree` wrapping the root of this element's document.
+    fn getroottree(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        cold_methods(py)?.getroottree.call1(py, (slf,))
+    }
+
+    /// Process `xi:include` directives in this subtree.
+    #[pyo3(signature = (*, network_access=false))]
+    fn xinclude(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        network_access: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let kw = PyDict::new(py);
+        kw.set_item("network_access", network_access)?;
+        cold_methods(py)?.xinclude.call(py, (slf,), Some(&kw))
+    }
+
+    /// Evaluate an XPath 1.0 expression relative to this element.
+    #[pyo3(signature = (_path, namespaces=None, smart_strings=true, **variables))]
+    fn xpath(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        _path: Bound<'_, PyAny>,
+        namespaces: Option<Bound<'_, PyAny>>,
+        smart_strings: bool,
+        variables: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        cold_methods(py)?
+            .xpath
+            .call(py, (slf, _path, namespaces, smart_strings), variables)
     }
 }
 
-// ---------------------------------------------------------------------------
-// DocHolderBase -- native per-document identity proxy cache
-// ---------------------------------------------------------------------------
+impl ElementBase {
+    /// Clone this element's subtree into a standalone document:
+    /// - O(1) Copy-on-Write (`Arc::clone(&guard.cell)`) when this element is
+    ///   the sole child of a compact `Document` with no `doctype`.
+    /// - Flat compact-to-compact subtree copy otherwise.
+    fn clone_standalone(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let id = NodeId::new(self.node_id.get());
+        let h_ref = self.holder_ref();
+        let cow_cell: Option<Arc<DocCell>> = {
+            let guard = h_ref.shared.read_gil(py);
+            let doc = guard.doc();
+            if doc.is_compact()
+                && doc.doctype.is_none()
+                && doc.document_element() == Some(id)
+                && doc.first_child(doc.root()) == Some(id)
+                && doc.last_child(doc.root()) == Some(id)
+            {
+                Some(Arc::clone(&guard.cell))
+            } else {
+                None
+            }
+        };
+        let (owned, new_nid) = if let Some(cell) = cow_cell {
+            (OwnedDoc { cell, mut_gen: 0 }, id.index())
+        } else {
+            let (cloned_doc, new_id) = {
+                let guard = h_ref.shared.read_gil(py);
+                guard
+                    .doc()
+                    .clone_subtree_as_document(id, true)
+                    .ok_or_else(|| {
+                        PyValueError::new_err(
+                            "cannot clone this node (document root or attribute node)",
+                        )
+                    })?
+            };
+            (OwnedDoc::from_owned(cloned_doc), new_id.index())
+        };
+        let shared = Arc::new(DocLock::new(owned));
+        let doc_py = Py::new(
+            py,
+            Document {
+                inner: Arc::clone(&shared),
+            },
+        )?;
+        let holder = Bound::new(py, DocHolderBase::from_parts(py, doc_py, shared))?;
+        DocHolderBase::proxy_for_id(&holder, new_nid)
+    }
+}
 
-const PROXY_SWEEP_MIN: usize = 4096;
-
-/// Subclassable native base for `pyuppsala.etree._DocHolder`.
-///
-/// Owns one native `Document` plus the identity-stable proxy cache mapping
-/// `node_id -> weakref(_Element)`, so repeated lookups of the same underlying
-/// node return the *same* Python wrapper (`root[0] is root[0]`, matching
-/// lxml). Runs the entire hit path (indexed weakref lookup + upgrade) and the
-/// miss path (construct `_Element` via the registered type object, insert a
-/// callback-free weakref, opportunistic dead-entry sweep) in Rust; the pure
-/// Python version of this cache was ~0.5 s of the pyFF full-sign profile and
-/// its per-append dead sweep was quadratic during aggregation.
-///
-/// The Python `_DocHolder` subclass keeps only the cold, Python-flavoured
-/// state (`_ns_counter`, `base_url`, `new_prefix`).
-#[pyclass(subclass, weakref, name = "_DocHolderBase")]
-struct DocHolderBase {
-    /// The owned native document (a `Document` pyclass instance).
-    doc: Py<Document>,
-    /// node_id -> callback-free weakref to the live `_Element` wrapper.
-    ///
-    /// Node ids are dense arena indexes, so a vector avoids hashing on every
-    /// traversal/proxy lookup. Empty slots are nodes that have never had a
-    /// proxy or whose dead weakref was swept.
-    proxies: Vec<Option<Py<pyo3::types::PyWeakrefReference>>>,
-    /// Compact list of slots that may contain a live proxy or unswept
-    /// tombstone. This keeps dead-weakref sweeps proportional to cache churn,
-    /// not to the highest node id reached during a document walk.
-    tracked_proxy_slots: Vec<usize>,
-    /// Per-node membership bit for `tracked_proxy_slots`.
-    ///
-    /// A slot can be tracked while `proxies[nid]` is `None` after explicit
-    /// cache surgery; the next sweep compacts those entries away. Keeping the
-    /// bit set until then prevents duplicate tracked-slot entries when the same
-    /// node id is removed and reinserted before a sweep.
-    proxy_slot_tracked: Vec<bool>,
-    /// Number of `Some` slots in `proxies` (live + not-yet-swept tombstones).
-    proxy_entries: usize,
-    /// Cache size at which the next `proxy()` sweeps dead weakrefs; re-armed
-    /// after each sweep to `max(PROXY_SWEEP_MIN, 2 * live)` so transient walks
-    /// hold a bounded number of tombstones without sweeping every few hundred
-    /// short-lived proxies.
-    sweep_at: usize,
-    /// Interned Clark-notation tag strings, keyed by the actual
-    /// `(namespace_uri, local_name)` pair.
-    ///
-    /// A document normally has a few dozen unique QNames. A tiny linear table is
-    /// cheaper than SipHashing the namespace/local strings on every `.tag` read.
-    tag_table: Vec<InternedTag>,
+/// Fast FNV-1a style hash of `(ns_id, local_bytes)` for the open-addressed tag table.
+#[inline(always)]
+fn hash_tag_key(ns_id: u16, ns_len: usize, local: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ ((ns_id as u64) << 32) ^ (ns_len as u64);
+    for &b in local {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 struct InternedTag {
+    hash: u64,
+    ns_id: u16,
     ns: Option<String>,
     local: String,
-    object: Py<pyo3::types::PyString>,
+    object: Py<PyString>,
 }
 
 impl InternedTag {
-    fn matches(&self, ns: Option<&str>, local: &str) -> bool {
-        self.ns.as_deref() == ns && self.local == local
+    #[inline(always)]
+    fn matches(&self, ns_id: u16, ns: Option<&str>, local: &str) -> bool {
+        if self.local != local {
+            return false;
+        }
+        if ns_id != u16::MAX && self.ns_id == ns_id {
+            return true;
+        }
+        self.ns.as_deref() == ns
     }
 }
 
-impl DocHolderBase {
-    fn sweep_dead(&mut self, py: Python<'_>) {
-        use pyo3::types::PyWeakrefMethods;
-        let mut live_entries = 0usize;
-        let tracked = std::mem::take(&mut self.tracked_proxy_slots);
-        self.tracked_proxy_slots
-            .reserve(tracked.len().min(self.proxy_entries));
-        for nid in tracked {
-            let keep = match self.proxies.get_mut(nid) {
-                Some(slot) => {
-                    if slot
-                        .as_ref()
-                        .is_some_and(|wref| wref.bind(py).upgrade().is_some())
-                    {
-                        live_entries += 1;
-                        true
-                    } else {
-                        *slot = None;
-                        false
-                    }
-                }
-                None => false,
-            };
-            if keep {
-                self.tracked_proxy_slots.push(nid);
-            } else if let Some(tracked) = self.proxy_slot_tracked.get_mut(nid) {
-                *tracked = false;
-            }
+struct HolderState {
+    proxies: Vec<*mut pyo3::ffi::PyObject>,
+    live_count: usize,
+    tag_buckets: Vec<Option<InternedTag>>,
+    tag_count: usize,
+    ns_str_intern: Vec<(String, Py<PyString>)>,
+    nsmap_cache_node: Option<usize>,
+    nsmap_cache_gen: u64,
+    nsmap_cache_dict: Option<Py<PyDict>>,
+    ns_counter: usize,
+    base_url: Py<PyAny>,
+}
+
+impl HolderState {
+    #[inline]
+    fn insert_proxy_ptr(&mut self, nid: usize, ptr: *mut pyo3::ffi::PyObject) {
+        if nid >= self.proxies.len() {
+            self.proxies.resize(nid + 1, std::ptr::null_mut());
         }
-        while self.proxies.last().is_some_and(Option::is_none)
-            && self
-                .proxy_slot_tracked
-                .last()
-                .is_some_and(|tracked| !*tracked)
-        {
-            self.proxies.pop();
-            self.proxy_slot_tracked.pop();
+        if self.proxies[nid].is_null() {
+            self.live_count += 1;
         }
-        self.proxy_entries = live_entries;
-        self.sweep_at = std::cmp::max(PROXY_SWEEP_MIN, live_entries * 2);
+        self.proxies[nid] = ptr;
     }
 
-    fn remove_proxy_slot(&mut self, nid: usize) -> Option<Py<pyo3::types::PyWeakrefReference>> {
-        let slot = self.proxies.get_mut(nid)?;
-        let old = slot.take();
-        if old.is_some() {
-            self.proxy_entries = self.proxy_entries.saturating_sub(1);
+    #[inline]
+    fn remove_proxy_ptr(&mut self, nid: usize) -> *mut pyo3::ffi::PyObject {
+        let Some(slot) = self.proxies.get_mut(nid) else {
+            return std::ptr::null_mut();
+        };
+        let old = *slot;
+        if !old.is_null() {
+            *slot = std::ptr::null_mut();
+            self.live_count = self.live_count.saturating_sub(1);
         }
         old
     }
 
-    fn insert_proxy_slot(&mut self, nid: usize, wref: Py<pyo3::types::PyWeakrefReference>) {
-        if nid >= self.proxies.len() {
-            self.proxies.resize_with(nid + 1, || None);
-            self.proxy_slot_tracked.resize(nid + 1, false);
+    #[inline(always)]
+    fn lookup_tag_fast(
+        &self,
+        py: Python<'_>,
+        ns_id: u16,
+        ns: Option<&str>,
+        local: &str,
+    ) -> Option<Py<PyString>> {
+        let cap = self.tag_buckets.len();
+        if cap == 0 {
+            return None;
         }
-        if self.proxies[nid].is_none() {
-            self.proxy_entries += 1;
+        let mask = cap - 1;
+        let h = hash_tag_key(ns_id, ns.map_or(0, str::len), local.as_bytes());
+        let mut idx = (h as usize) & mask;
+        loop {
+            let entry = self.tag_buckets[idx].as_ref()?;
+            if entry.hash == h && entry.matches(ns_id, ns, local) {
+                return Some(entry.object.clone_ref(py));
+            }
+            idx = (idx + 1) & mask;
         }
-        if !self.proxy_slot_tracked[nid] {
-            self.proxy_slot_tracked[nid] = true;
-            self.tracked_proxy_slots.push(nid);
+    }
+
+    fn insert_tag_entry(&mut self, entry: InternedTag) {
+        if self.tag_buckets.is_empty() || (self.tag_count + 1) * 2 > self.tag_buckets.len() {
+            let new_cap = (self.tag_buckets.len() * 2).max(32);
+            let mut new_buckets: Vec<Option<InternedTag>> = (0..new_cap).map(|_| None).collect();
+            let mask = new_cap - 1;
+            for old in self.tag_buckets.drain(..).flatten() {
+                let mut idx = (old.hash as usize) & mask;
+                while new_buckets[idx].is_some() {
+                    idx = (idx + 1) & mask;
+                }
+                new_buckets[idx] = Some(old);
+            }
+            self.tag_buckets = new_buckets;
         }
-        self.proxies[nid] = Some(wref);
+        let mask = self.tag_buckets.len() - 1;
+        let mut idx = (entry.hash as usize) & mask;
+        while self.tag_buckets[idx].is_some() {
+            idx = (idx + 1) & mask;
+        }
+        self.tag_buckets[idx] = Some(entry);
+        self.tag_count += 1;
     }
 }
 
+/// Native frozen per-document holder owning the `Document`, raw-pointer identity
+/// proxy cache, open-addressed tag intern table, and parent `nsmap` cache.
+/// Marked `frozen` so `Py<DocHolderBase>::get()` reads `shared` and `state`
+/// directly in 1 instruction with zero PyO3 `PyClassBorrowChecker` overhead.
+#[pyclass(frozen, subclass, weakref, name = "_DocHolderBase")]
+struct DocHolderBase {
+    doc: Py<Document>,
+    shared: SharedDoc,
+    state: UnsafeCell<HolderState>,
+}
+
+// SAFETY: `state` is only ever accessed while holding the Python GIL.
+unsafe impl Send for DocHolderBase {}
+unsafe impl Sync for DocHolderBase {}
+
 impl DocHolderBase {
-    /// Look up the interned Clark tag for `(namespace_uri, local_name)`.
-    ///
-    /// Read-only companion to [`DocHolderBase::intern_tag`]: a hit costs a
-    /// short linear scan over the document's unique tag names and an incref --
-    /// no Python-object allocation, no Python code -- so it is safe to call
-    /// while the document mutex (or a holder borrow) is held.
-    fn lookup_tag(
-        &self,
-        py: Python<'_>,
-        ns: Option<&str>,
-        local: &str,
-    ) -> PyResult<Option<Py<pyo3::types::PyString>>> {
-        for tag in &self.tag_table {
-            if tag.matches(ns, local) {
-                return Ok(Some(tag.object.clone_ref(py)));
-            }
+    fn from_parts(py: Python<'_>, doc: Py<Document>, shared: SharedDoc) -> Self {
+        DocHolderBase {
+            doc,
+            shared,
+            state: UnsafeCell::new(HolderState {
+                proxies: Vec::new(),
+                live_count: 0,
+                tag_buckets: Vec::new(),
+                tag_count: 0,
+                ns_str_intern: Vec::new(),
+                nsmap_cache_node: None,
+                nsmap_cache_gen: u64::MAX,
+                nsmap_cache_dict: None,
+                ns_counter: 0,
+                base_url: py.None(),
+            }),
         }
-        Ok(None)
     }
 
-    /// Return the interned `Py<PyString>` for the Clark tag of
-    /// `(namespace_uri, local_name)`, formatting and caching it on first
-    /// sight. Hits allocate nothing and return the same object every time.
-    ///
-    /// Takes the holder as a `Bound` rather than `&mut self` so no `RefCell`
-    /// borrow is held while the Python string is allocated: `PyString::new`
-    /// can trigger GC, and a finalizer may re-enter this holder (the same
-    /// hazard `proxy_for_id` guards against). Callers must not hold the
-    /// document mutex either -- use [`DocHolderBase::lookup_tag`] under the
-    /// lock and call this only after releasing it.
-    fn intern_tag(
-        slf: &Bound<'_, DocHolderBase>,
+    #[inline(always)]
+    fn lookup_tag_fast(
+        &self,
         py: Python<'_>,
+        ns_id: u16,
         ns: Option<&str>,
         local: &str,
-    ) -> PyResult<Py<pyo3::types::PyString>> {
-        if let Some(s) = slf.borrow().lookup_tag(py, ns, local)? {
+    ) -> Option<Py<PyString>> {
+        unsafe { (*self.state.get()).lookup_tag_fast(py, ns_id, ns, local) }
+    }
+
+    fn intern_tag_fast(
+        &self,
+        py: Python<'_>,
+        ns_id: u16,
+        ns: Option<&str>,
+        local: &str,
+    ) -> PyResult<Py<PyString>> {
+        if let Some(s) = self.lookup_tag_fast(py, ns_id, ns, local) {
             return Ok(s);
         }
-        // Miss: allocate with no borrow held (see doc comment above).
         let clark = match ns {
-            Some(ns) => format!("{{{}}}{}", ns, local),
-            None => local.to_string(),
+            Some(ns) if !ns.is_empty() => format!("{{{}}}{}", ns, local),
+            _ => local.to_string(),
         };
-        let obj = pyo3::types::PyString::new(py, &clark).unbind();
-        // Re-check under the write borrow: a GC finalizer may have interned
-        // the same tag while we allocated. Returning the existing entry keeps
-        // identity stable (exactly one object per unique tag).
-        let mut cell = slf.borrow_mut();
-        for tag in &cell.tag_table {
-            if tag.matches(ns, local) {
-                return Ok(tag.object.clone_ref(py));
-            }
+        let obj = PyString::new(py, &clark).unbind();
+        let st = unsafe { &mut *self.state.get() };
+        if let Some(s) = st.lookup_tag_fast(py, ns_id, ns, local) {
+            return Ok(s);
         }
-        cell.tag_table.push(InternedTag {
+        let h = hash_tag_key(ns_id, ns.map_or(0, str::len), local.as_bytes());
+        st.insert_tag_entry(InternedTag {
+            hash: h,
+            ns_id,
             ns: ns.map(str::to_owned),
             local: local.to_string(),
             object: obj.clone_ref(py),
@@ -2727,204 +3207,297 @@ impl DocHolderBase {
         Ok(obj)
     }
 
-    /// Return the identity-stable `_Element` for node id `nid`, creating and
-    /// caching it if no live wrapper exists. `node` supplies an existing
-    /// native `Node` handle to reuse on the miss path (avoids re-creating
-    /// one); pass `None` to build the handle only when actually needed.
-    ///
-    /// Structured in three phases so the `RefCell` borrow is never held
-    /// across a call into Python: constructing `_Element` can trigger GC,
-    /// and a finalizer may re-enter `proxy` on this same holder, which would
-    /// panic on an overlapping borrow.
-    fn proxy_for_id(
-        slf: &Bound<'_, DocHolderBase>,
-        nid: usize,
-        node: Option<Py<Node>>,
-    ) -> PyResult<Py<PyAny>> {
-        use pyo3::types::PyWeakrefMethods;
-        let py = slf.py();
-        // Phase 1: cache hit under a short borrow. Upgrading a weakref reads
-        // a pointer and increfs -- it runs no Python code, so holding the
-        // borrow here is safe. On a hit the cached wrapper is returned as-is:
-        // its stored Rust handle is just `(Arc, node_id)`, both invariant for the
-        // life of the document, so no refresh is needed.
-        {
-            let cell = slf.borrow();
-            if let Some(Some(wref)) = cell.proxies.get(nid) {
-                if let Some(el) = wref.bind(py).upgrade() {
-                    return Ok(el.unbind());
+    fn intern_ns_str(&self, py: Python<'_>, s: &str) -> Py<PyString> {
+        unsafe {
+            let st = &*self.state.get();
+            for (k, v) in &st.ns_str_intern {
+                if k == s {
+                    return v.clone_ref(py);
                 }
-                // Dead tombstone: fall through and recreate (the insert below
-                // overwrites it).
             }
         }
-        // Phase 2: miss -- construct outside any borrow.
-        let node_obj: Py<PyAny> = match node {
-            Some(n) => n.into_any(),
-            None => py.None(),
-        };
-        let eltype = ELEMENT_TYPE
-            .get(py)
-            .ok_or_else(|| PyRuntimeError::new_err("etree element type not registered"))?;
-        // `type.__call__` -> PyO3 `tp_new` -> `ElementBase::new`; `_Element`
-        // defines no `__init__`, so no Python frame runs here.
-        let el = eltype.bind(py).call1((slf, node_obj, nid))?;
-        let wref = pyo3::types::PyWeakrefReference::new(&el)?;
-        // Phase 3: insert + opportunistic sweep under a fresh borrow.
-        {
-            let mut cell = slf.borrow_mut();
-            cell.insert_proxy_slot(nid, wref.unbind());
-            if cell.proxy_entries >= cell.sweep_at {
-                cell.sweep_dead(py);
+        let obj = PyString::new(py, s).unbind();
+        unsafe {
+            let st = &mut *self.state.get();
+            for (k, v) in &st.ns_str_intern {
+                if k == s {
+                    return v.clone_ref(py);
+                }
             }
+            st.ns_str_intern.push((s.to_string(), obj.clone_ref(py)));
         }
-        Ok(el.unbind())
+        obj
     }
+
+    /// Return the identity-stable `_Element` for `nid`:
+    /// - Cache HIT: raw pointer load + `Py_REFCNT > 0` + `Py_INCREF` (~4 ns, zero RefCell!).
+    /// - Cache MISS: direct freelist `Bound::new(ElementBase)` (~20 ns, zero RefCell!).
+    #[inline]
+    fn proxy_for_id(slf: &Bound<'_, DocHolderBase>, nid: usize) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
+        let h = slf.get();
+        unsafe {
+            let st = &*h.state.get();
+            if let Some(&ptr) = st.proxies.get(nid) {
+                if !ptr.is_null() && pyo3::ffi::Py_REFCNT(ptr) > 0 {
+                    pyo3::ffi::Py_INCREF(ptr);
+                    return Ok(Bound::from_owned_ptr(py, ptr).unbind());
+                }
+            }
+        }
+        let el = Bound::new(
+            py,
+            ElementBase {
+                holder: UnsafeCell::new(slf.clone().unbind()),
+                node_id: Cell::new(nid),
+                self_ptr: Cell::new(std::ptr::null_mut()),
+            },
+        )?;
+        let raw_ptr = el.as_ptr();
+        el.get().self_ptr.set(raw_ptr);
+        unsafe {
+            (*h.state.get()).insert_proxy_ptr(nid, raw_ptr);
+        }
+        Ok(el.unbind().into_any())
+    }
+
+    fn repoint_subtree_ids(
+        slf: &Bound<'_, DocHolderBase>,
+        dst: &Bound<'_, DocHolderBase>,
+        snode_id: NodeId,
+        dnode_id: NodeId,
+    ) -> PyResult<()> {
+        let py = slf.py();
+        if slf.is(dst) {
+            return Ok(());
+        }
+        let src_h = slf.get();
+        let dst_h = dst.get();
+        let live = unsafe { (*src_h.state.get()).live_count };
+        if live == 0 {
+            return Ok(());
+        }
+        // Fast path: 1 live proxy and it's the moved root itself -> O(1), skip tree walk!
+        if live == 1 {
+            let root_ptr = unsafe {
+                (&*src_h.state.get())
+                    .proxies
+                    .get(snode_id.index())
+                    .copied()
+                    .unwrap_or(std::ptr::null_mut())
+            };
+            if !root_ptr.is_null() && unsafe { pyo3::ffi::Py_REFCNT(root_ptr) > 0 } {
+                unsafe { pyo3::ffi::Py_INCREF(root_ptr) };
+                let el_any: Py<PyAny> = unsafe { Bound::from_owned_ptr(py, root_ptr).unbind() };
+                unsafe { (*src_h.state.get()).remove_proxy_ptr(snode_id.index()) };
+                let el_base = el_any.bind(py).cast::<ElementBase>()?;
+                let el_ref = el_base.get();
+                unsafe {
+                    el_ref.set_holder_py(dst.clone().unbind());
+                }
+                el_ref.node_id.set(dnode_id.index());
+                unsafe { (*dst_h.state.get()).insert_proxy_ptr(dnode_id.index(), root_ptr) };
+                return Ok(());
+            }
+        }
+        let pairs: Vec<(usize, usize)> = {
+            let src_shared = Arc::clone(&src_h.shared);
+            let dst_shared = Arc::clone(&dst_h.shared);
+            let mut pairs = Vec::new();
+            if Arc::ptr_eq(&src_shared, &dst_shared) {
+                let guard = src_shared.read_gil(py);
+                let doc = guard.doc();
+                let mut stack = vec![(snode_id, dnode_id)];
+                while let Some((s, d)) = stack.pop() {
+                    pairs.push((s.index(), d.index()));
+                    let mut sc = doc.first_child(s);
+                    let mut dc = doc.first_child(d);
+                    while let (Some(scn), Some(dcn)) = (sc, dc) {
+                        stack.push((scn, dcn));
+                        sc = doc.next_sibling(scn);
+                        dc = doc.next_sibling(dcn);
+                    }
+                }
+            } else {
+                let (sg, dg) = lock_two_read_gil(py, &src_shared, &dst_shared);
+                let sdoc = sg.doc();
+                let ddoc = dg.doc();
+                let mut stack = vec![(snode_id, dnode_id)];
+                while let Some((s, d)) = stack.pop() {
+                    pairs.push((s.index(), d.index()));
+                    let mut sc = sdoc.first_child(s);
+                    let mut dc = ddoc.first_child(d);
+                    while let (Some(scn), Some(dcn)) = (sc, dc) {
+                        stack.push((scn, dcn));
+                        sc = sdoc.next_sibling(scn);
+                        dc = ddoc.next_sibling(dcn);
+                    }
+                }
+            }
+            pairs
+        };
+        for (sid, did) in pairs {
+            let ptr = unsafe { (*src_h.state.get()).remove_proxy_ptr(sid) };
+            if ptr.is_null() || unsafe { pyo3::ffi::Py_REFCNT(ptr) <= 0 } {
+                continue;
+            }
+            unsafe { pyo3::ffi::Py_INCREF(ptr) };
+            let el_any: Py<PyAny> = unsafe { Bound::from_owned_ptr(py, ptr).unbind() };
+            let el_base = el_any.bind(py).cast::<ElementBase>()?;
+            let el_ref = el_base.get();
+            unsafe {
+                el_ref.set_holder_py(dst.clone().unbind());
+            }
+            el_ref.node_id.set(did);
+            unsafe { (*dst_h.state.get()).insert_proxy_ptr(did, ptr) };
+            if unsafe { (*src_h.state.get()).live_count } == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn apply_own_ns_decls(
+    py: Python<'_>,
+    holder: &DocHolderBase,
+    doc: &UDocument<'_>,
+    id: NodeId,
+    dict: &Bound<'_, PyDict>,
+) -> PyResult<()> {
+    let mut err: Option<PyErr> = None;
+    doc.for_each_ns_decl(id, |p, u| {
+        if err.is_some() {
+            return;
+        }
+        let u_py = holder.intern_ns_str(py, u);
+        let res = if p.is_empty() {
+            dict.set_item(py.None(), u_py)
+        } else {
+            let p_py = holder.intern_ns_str(py, p);
+            dict.set_item(p_py, u_py)
+        };
+        if let Err(e) = res {
+            err = Some(e);
+        }
+    });
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn build_nsmap_dict<'py>(
+    py: Python<'py>,
+    holder: &DocHolderBase,
+    doc: &UDocument<'_>,
+    id: NodeId,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mut chain = Vec::new();
+    let mut cur = Some(id);
+    while let Some(nid) = cur {
+        if doc.node_kind_tag_of(nid) == Some(NodeKindTag::Element) {
+            chain.push(nid);
+            cur = doc.parent(nid);
+        } else {
+            break;
+        }
+    }
+    let d = PyDict::new(py);
+    for &nid in chain.iter().rev() {
+        if doc.has_own_ns_decls(nid) {
+            apply_own_ns_decls(py, holder, doc, nid, &d)?;
+        }
+    }
+    Ok(d)
 }
 
 #[pymethods]
 impl DocHolderBase {
     #[new]
-    fn new(doc: Py<Document>) -> Self {
-        DocHolderBase {
-            doc,
-            proxies: Vec::new(),
-            tracked_proxy_slots: Vec::new(),
-            proxy_slot_tracked: Vec::new(),
-            proxy_entries: 0,
-            sweep_at: PROXY_SWEEP_MIN,
-            tag_table: Vec::new(),
-        }
+    fn new(py: Python<'_>, doc: Py<Document>) -> Self {
+        let shared = Arc::clone(&doc.bind(py).borrow().inner);
+        DocHolderBase::from_parts(py, doc, shared)
     }
 
-    /// The owned native `Document`.
     #[getter]
     fn doc(&self, py: Python<'_>) -> Py<Document> {
         self.doc.clone_ref(py)
     }
 
-    /// Return the identity-stable `_Element` wrapper for `node` (or None for
-    /// None), creating and caching it on first access. See the class docs;
-    /// this is the native port of the former Python `_DocHolder.proxy`.
+    #[getter(base_url)]
+    fn get_base_url(&self, py: Python<'_>) -> Py<PyAny> {
+        unsafe { (*self.state.get()).base_url.clone_ref(py) }
+    }
+
+    #[setter(base_url)]
+    fn set_base_url(&self, value: Py<PyAny>) {
+        unsafe {
+            (*self.state.get()).base_url = value;
+        }
+    }
+
+    #[getter(_ns_counter)]
+    fn get_ns_counter(&self) -> usize {
+        unsafe { (*self.state.get()).ns_counter }
+    }
+
+    #[setter(_ns_counter)]
+    fn set_ns_counter(&self, value: usize) {
+        unsafe {
+            (*self.state.get()).ns_counter = value;
+        }
+    }
+
+    /// Generate a fresh `ns<N>` prefix not already in scope on `node`.
+    fn new_prefix(&self, py: Python<'_>, node: PyRef<'_, Node>) -> PyResult<String> {
+        let mut in_scope: Vec<String> = Vec::new();
+        {
+            let guard = self.shared.read_gil(py);
+            let doc = guard.doc();
+            let mut cur = Some(node.id);
+            while let Some(id) = cur {
+                if doc.node_kind_tag_of(id) != Some(NodeKindTag::Element) {
+                    break;
+                }
+                doc.for_each_ns_decl(id, |p, _| {
+                    if !p.is_empty() {
+                        in_scope.push(p.to_string());
+                    }
+                });
+                cur = doc.parent(id);
+            }
+        }
+        let st = unsafe { &mut *self.state.get() };
+        loop {
+            let pfx = format!("ns{}", st.ns_counter);
+            st.ns_counter += 1;
+            if !in_scope.iter().any(|s| s == &pfx) {
+                return Ok(pfx);
+            }
+        }
+    }
+
     fn proxy(slf: &Bound<'_, Self>, node: Option<Py<Node>>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
         let Some(node) = node else {
             return Ok(py.None());
         };
         let nid = node.bind(py).borrow().id.index();
-        DocHolderBase::proxy_for_id(slf, nid, Some(node))
+        DocHolderBase::proxy_for_id(slf, nid)
     }
 
-    /// Move any live proxies from the source subtree rooted at `snode` (in
-    /// this holder's document) onto the cloned subtree rooted at `dnode` (in
-    /// `dst`'s document), preserving Python identity across cross-document
-    /// moves -- the native port of the former `_repoint_subtree`.
-    ///
-    /// Runs in two phases: (A) collect the `(source id, clone id)` pairs by a
-    /// lock-step arena walk under both document locks (pure reads, no Python
-    /// allocation while locked, so GC cannot re-enter and try to re-lock);
-    /// (B) with the GIL only, re-point each live wrapper and move its cache
-    /// entry. The upfront dead sweep keeps a holder whose proxies are all
-    /// dead on the O(1) fast path instead of degrading the walk to
-    /// O(proxies * subtree) (the historical quadratic-append bug).
     fn repoint_subtree(
         slf: &Bound<'_, Self>,
         dst: &Bound<'_, DocHolderBase>,
         snode: PyRef<'_, Node>,
         dnode: PyRef<'_, Node>,
     ) -> PyResult<()> {
-        use pyo3::types::PyWeakrefMethods;
-        let py = slf.py();
-        if slf.is(dst) {
-            // Same holder on both sides: nothing to move between caches.
-            return Ok(());
-        }
-        // Upfront dead sweep + emptiness fast path.
-        {
-            let mut cell = slf.borrow_mut();
-            cell.sweep_dead(py);
-            if cell.proxy_entries == 0 {
-                return Ok(());
-            }
-        }
-        // Phase A: lock-step pair collection. Both mutexes are taken in the
-        // same fixed global order (by Arc address) as `Document::import_subtree`
-        // so the two-document lock discipline stays unique crate-wide.
-        let mut pairs: Vec<(usize, usize)> = Vec::new();
-        {
-            let src_shared = Arc::clone(&snode.doc);
-            let dst_shared = Arc::clone(&dnode.doc);
-            let lock_err = |e: std::sync::PoisonError<std::sync::MutexGuard<'_, OwnedDoc>>| {
-                PyRuntimeError::new_err(e.to_string())
-            };
-            let (src_guard, dst_guard) = if Arc::ptr_eq(&src_shared, &dst_shared) {
-                // Clones within one document share a single lock.
-                (src_shared.lock().map_err(lock_err)?, None)
-            } else if Arc::as_ptr(&dst_shared) < Arc::as_ptr(&src_shared) {
-                let d = dst_shared.lock().map_err(lock_err)?;
-                let s = src_shared.lock().map_err(lock_err)?;
-                (s, Some(d))
-            } else {
-                let s = src_shared.lock().map_err(lock_err)?;
-                let d = dst_shared.lock().map_err(lock_err)?;
-                (s, Some(d))
-            };
-            let sdoc = src_guard.doc();
-            let ddoc = match &dst_guard {
-                Some(g) => g.doc(),
-                None => sdoc,
-            };
-            // Children are cloned in document order, so a positional lock-step
-            // walk pairs source and clone nodes exactly (same invariant the
-            // Python `zip(snode.children, dnode.children)` walk relied on).
-            let mut stack = vec![(snode.id, dnode.id)];
-            while let Some((s, d)) = stack.pop() {
-                pairs.push((s.index(), d.index()));
-                let mut sc = sdoc.first_child(s);
-                let mut dc = ddoc.first_child(d);
-                while let (Some(scn), Some(dcn)) = (sc, dc) {
-                    stack.push((scn, dcn));
-                    sc = sdoc.next_sibling(scn);
-                    dc = ddoc.next_sibling(dcn);
-                }
-            }
-        }
-        // Phase B: cache surgery, GIL only (no document locks held).
-        let dst_shared = Arc::clone(&dnode.doc);
-        let dst_obj: Py<PyAny> = dst.clone().unbind().into_any();
-        for (sid, did) in pairs {
-            let wref = slf.borrow_mut().remove_proxy_slot(sid);
-            let Some(wref) = wref else { continue };
-            let Some(el) = wref.bind(py).upgrade() else {
-                continue; // dead tombstone: reclaimed by the remove above
-            };
-            let el_base = el.cast::<ElementBase>()?;
-            {
-                let mut b = el_base.borrow_mut();
-                b.holder = dst_obj.clone_ref(py);
-                b.doc = Arc::clone(&dst_shared);
-                b.node_id = did;
-            }
-            // The weakref still points at `el`; reuse it under the new key.
-            {
-                let mut dst_cell = dst.borrow_mut();
-                dst_cell.insert_proxy_slot(did, wref);
-                if dst_cell.proxy_entries >= dst_cell.sweep_at {
-                    dst_cell.sweep_dead(py);
-                }
-            }
-            if slf.borrow().proxy_entries == 0 {
-                // Every live source proxy has been moved; skip the rest of
-                // the (possibly large) subtree.
-                break;
-            }
-        }
-        Ok(())
+        DocHolderBase::repoint_subtree_ids(slf, dst, snode.id, dnode.id)
     }
 
-    /// Number of cache entries (live + not-yet-swept tombstones); for tests.
     fn _proxy_cache_len(&self) -> usize {
-        self.proxy_entries
+        unsafe { (*self.state.get()).live_count }
     }
 }
 
@@ -2963,21 +3536,13 @@ impl NodeIterator {
 // DescendantIterator
 // ---------------------------------------------------------------------------
 
-/// The tag filter applied while walking a subtree (parsed once when the
-/// iterator is created so the hot `__next__` loop does no string work).
 enum DescFilter {
-    /// `tag=None`: elements, comments and processing instructions.
     All,
-    /// `tag="*"`: elements only.
     Elements,
-    /// A specific element name. `ns` is `None` for the no-namespace case (a
-    /// bare local name or an empty `{}` namespace), matching lxml.
     Named { ns: Option<String>, local: String },
 }
 
 impl DescFilter {
-    /// Parse an lxml-style tag argument into a filter. `None` -> `All`,
-    /// `"*"` -> `Elements`, `"{ns}local"`/`"local"` -> `Named`.
     fn parse(tag: Option<&str>) -> DescFilter {
         match tag {
             None => DescFilter::All,
@@ -2988,8 +3553,6 @@ impl DescFilter {
                         let ns = &rest[..idx];
                         let local = &rest[idx + 1..];
                         return DescFilter::Named {
-                            // An empty namespace ("{}local") is the no-namespace
-                            // case in lxml, so normalise "" to None.
                             ns: if ns.is_empty() {
                                 None
                             } else {
@@ -3006,13 +3569,94 @@ impl DescFilter {
             }
         }
     }
+
+    #[inline(always)]
+    fn as_scan_args(&self) -> (u8, Option<&str>, &str) {
+        match self {
+            DescFilter::All => (0, None, ""),
+            DescFilter::Elements => (1, None, ""),
+            DescFilter::Named { ns, local } => (2, ns.as_deref(), local.as_str()),
+        }
+    }
 }
 
-/// Convert an optional etree tag filter into the native descendant-walk filter.
-///
-/// Accepts ``None``, strings, and QName-like objects exposing string ``.text``.
-/// Missing ``.text`` means "not QName-like"; other ``.text`` access failures are
-/// returned unchanged.
+/// Zero-alloc tag parser for `ElementBase::iter(tag)`: when `tag` is a Python
+/// `str`, keeps a reference to `Py<PyString>` and records byte offsets instead
+/// of heap-allocating `ns` and `local` Rust `String`s!
+#[allow(clippy::type_complexity)]
+fn parse_iter_tag(
+    py: Python<'_>,
+    tag: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(
+    u8,
+    Option<Py<PyString>>,
+    usize,
+    usize,
+    Option<String>,
+    String,
+)> {
+    let Some(tag) = tag else {
+        return Ok((0, None, 0, 0, None, String::new()));
+    };
+    if tag.is_none() {
+        return Ok((0, None, 0, 0, None, String::new()));
+    }
+    if let Ok(s_obj) = tag.cast::<PyString>() {
+        let s = pystr_as_str(py, s_obj)?;
+        if s == "*" {
+            return Ok((1, None, 0, 0, None, String::new()));
+        }
+        if let Some(rest) = s.strip_prefix('{') {
+            if let Some(idx) = rest.find('}') {
+                // `ns` is `s[1..1+idx]` (empty if idx == 0 -> ns_end = 0),
+                // `local` is `s[idx+2..]`.
+                let ns_end = if idx == 0 { 0 } else { 1 + idx };
+                return Ok((
+                    2,
+                    Some(s_obj.clone().unbind()),
+                    ns_end,
+                    idx + 2,
+                    None,
+                    String::new(),
+                ));
+            }
+        }
+        return Ok((2, Some(s_obj.clone().unbind()), 0, 0, None, String::new()));
+    }
+    // QName-like object with `.text` attribute.
+    match tag.getattr("text") {
+        Ok(text) => {
+            if let Ok(s_obj) = text.cast::<PyString>() {
+                let s = pystr_as_str(py, s_obj)?;
+                if s == "*" {
+                    return Ok((1, None, 0, 0, None, String::new()));
+                }
+                if let Some(rest) = s.strip_prefix('{') {
+                    if let Some(idx) = rest.find('}') {
+                        let ns_end = if idx == 0 { 0 } else { 1 + idx };
+                        return Ok((
+                            2,
+                            Some(s_obj.clone().unbind()),
+                            ns_end,
+                            idx + 2,
+                            None,
+                            String::new(),
+                        ));
+                    }
+                }
+                return Ok((2, Some(s_obj.clone().unbind()), 0, 0, None, String::new()));
+            }
+        }
+        Err(err) if err.is_instance_of::<PyAttributeError>(py) => {}
+        Err(err) => return Err(err),
+    }
+    let tag_repr = py_repr_string(tag)?;
+    Err(PyTypeError::new_err(format!(
+        "Invalid tag name {}",
+        tag_repr
+    )))
+}
+
 fn desc_filter_from_py_tag(tag: Option<&Bound<'_, PyAny>>) -> PyResult<DescFilter> {
     let Some(tag) = tag else {
         return Ok(DescFilter::All);
@@ -3041,81 +3685,39 @@ fn desc_filter_from_py_tag(tag: Option<&Bound<'_, PyAny>>) -> PyResult<DescFilte
 
 #[derive(Debug)]
 enum BulkScanError {
-    Runtime(String),
     Value(String),
 }
 
 impl BulkScanError {
     fn into_pyerr(self) -> PyErr {
         match self {
-            BulkScanError::Runtime(message) => PyRuntimeError::new_err(message),
             BulkScanError::Value(message) => PyValueError::new_err(message),
         }
     }
 }
 
+#[inline(always)]
 fn matching_attr_value<'a>(
     doc: &'a UDocument<'a>,
     id: NodeId,
     attr_ns: Option<&str>,
     attr_local: &str,
 ) -> Option<&'a str> {
-    doc.element(id).and_then(|el| {
-        el.attributes
-            .iter()
-            .find(|a| {
-                a.name.local_name.as_ref() == attr_local
-                    && a.name.namespace_uri.as_deref() == attr_ns
-            })
-            .map(|a| a.value.as_ref())
-    })
+    doc.get_attribute_exact(id, attr_ns, attr_local)
 }
 
-/// Namespace declarations `id` inherits from ancestor elements but does not
-/// declare itself, nearest ancestor first, one entry per prefix (empty prefix
-/// is the default namespace). This is the order the etree layer's
-/// former Python ancestor loop produced, so cross-document clones serialize
-/// byte-identically to before (`inherited_namespace_declarations` below keeps
-/// the outermost-first `nsmap` order used by standalone serialization).
-fn inherited_declarations_nearest_first(doc: &UDocument<'_>, id: NodeId) -> Vec<(String, String)> {
-    let mut seen: std::collections::HashSet<String> = doc
-        .element(id)
-        .map(|el| {
-            el.namespace_declarations
-                .iter()
-                .map(|(p, _)| p.to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut out = Vec::new();
-    let mut current = doc.parent(id);
-    while let Some(ancestor) = current {
-        match doc.element(ancestor) {
-            Some(element) => {
-                for (prefix, uri) in &element.namespace_declarations {
-                    if seen.insert(prefix.to_string()) {
-                        out.push((prefix.to_string(), uri.to_string()));
-                    }
-                }
-            }
-            None => break,
-        }
-        current = doc.parent(ancestor);
-    }
-    out
-}
-
-/// The `.text` of every `iter(tag)` match, selected by node kind: an element's
-/// leading text run, a comment's content, a processing instruction's data.
-/// Matches without text are skipped.
 fn collect_text_detached(doc: &UDocument<'_>, start: NodeId, filter: &DescFilter) -> Vec<String> {
-    let mut stack = vec![start];
-    let mut values = Vec::new();
-    while let Some(id) = advance_desc_walk(doc, &mut stack, filter) {
-        let text = match doc.node_kind(id) {
-            Some(NodeKind::Element(_)) => leading_text_run_detached(doc, id),
-            Some(NodeKind::Comment(text)) => Some(text.to_string()),
-            Some(NodeKind::ProcessingInstruction(pi)) => pi.data.as_ref().map(|d| d.to_string()),
+    let (mode, ns, local) = filter.as_scan_args();
+    let mut ids = Vec::new();
+    doc.scan_descendants_matching(start, mode, ns, local, usize::MAX, &mut ids);
+    let mut values = Vec::with_capacity(ids.len());
+    for id in ids {
+        let text = match doc.node_kind_tag_of(id) {
+            Some(NodeKindTag::Element) => leading_text_run_detached(doc, id),
+            Some(NodeKindTag::Comment) => doc.comment_text(id).map(str::to_string),
+            Some(NodeKindTag::ProcessingInstruction) => {
+                doc.pi_parts(id).and_then(|(_, d)| d.map(str::to_string))
+            }
             _ => None,
         };
         if let Some(text) = text {
@@ -3132,9 +3734,11 @@ fn collect_attr_detached(
     attr_ns: Option<&str>,
     attr_local: &str,
 ) -> Vec<String> {
-    let mut stack = vec![start];
-    let mut values = Vec::new();
-    while let Some(id) = advance_desc_walk(doc, &mut stack, filter) {
+    let (mode, ns, local) = filter.as_scan_args();
+    let mut ids = Vec::new();
+    doc.scan_descendants_matching(start, mode, ns, local, usize::MAX, &mut ids);
+    let mut values = Vec::with_capacity(ids.len());
+    for id in ids {
         if let Some(value) = matching_attr_value(doc, id, attr_ns, attr_local) {
             values.push(value.to_string());
         }
@@ -3146,13 +3750,12 @@ fn leading_text_run_detached(doc: &UDocument<'_>, id: NodeId) -> Option<String> 
     let mut out: Option<String> = None;
     let mut child = doc.first_child(id);
     while let Some(cid) = child {
-        match doc.node_kind(cid) {
-            Some(NodeKind::Text(_)) | Some(NodeKind::CData(_)) => {
-                let s = doc.text_content(cid).unwrap_or("");
+        match doc.text_content(cid) {
+            Some(s) => {
                 out.get_or_insert_with(String::new).push_str(s);
                 child = doc.next_sibling(cid);
             }
-            _ => break,
+            None => break,
         }
     }
     out
@@ -3168,14 +3771,22 @@ fn collect_grouped_text_detached(
     value_filter: &DescFilter,
 ) -> Vec<(Option<String>, Vec<String>)> {
     let mut out = Vec::new();
-    let mut group_stack = vec![start];
-    while let Some(group_id) = advance_desc_walk(doc, &mut group_stack, group_filter) {
-        let mut item_stack = vec![group_id];
-        while let Some(item_id) = advance_desc_walk(doc, &mut item_stack, item_filter) {
+    let (gm, gns, gl) = group_filter.as_scan_args();
+    let (im, ins, il) = item_filter.as_scan_args();
+    let (vm, vns, vl) = value_filter.as_scan_args();
+    let mut groups = Vec::new();
+    doc.scan_descendants_matching(start, gm, gns, gl, usize::MAX, &mut groups);
+    let mut items = Vec::new();
+    let mut vals = Vec::new();
+    for group_id in groups {
+        items.clear();
+        doc.scan_descendants_matching(group_id, im, ins, il, usize::MAX, &mut items);
+        for &item_id in &items {
             let key = matching_attr_value(doc, item_id, attr_ns, attr_local).map(str::to_string);
-            let mut values = Vec::new();
-            let mut value_stack = vec![item_id];
-            while let Some(value_id) = advance_desc_walk(doc, &mut value_stack, value_filter) {
+            vals.clear();
+            doc.scan_descendants_matching(item_id, vm, vns, vl, usize::MAX, &mut vals);
+            let mut values = Vec::with_capacity(vals.len());
+            for &value_id in &vals {
                 if let Some(text) = leading_text_run_detached(doc, value_id) {
                     values.push(text.trim().to_string());
                 }
@@ -3193,9 +3804,11 @@ fn sum_int_attr_detached(
     attr_ns: Option<&str>,
     attr_local: &str,
 ) -> Result<i64, BulkScanError> {
-    let mut stack = vec![start];
+    let (mode, ns, local) = filter.as_scan_args();
+    let mut ids = Vec::new();
+    doc.scan_descendants_matching(start, mode, ns, local, usize::MAX, &mut ids);
     let mut total = 0i64;
-    while let Some(id) = advance_desc_walk(doc, &mut stack, filter) {
+    for id in ids {
         let Some(value) = matching_attr_value(doc, id, attr_ns, attr_local) else {
             continue;
         };
@@ -3226,17 +3839,13 @@ fn clark_key_from_parts(ns: Option<&str>, local: &str) -> String {
 fn desc_filter_matches(doc: &UDocument<'_>, id: NodeId, filter: &DescFilter) -> bool {
     match filter {
         DescFilter::All => matches!(
-            doc.node_kind(id),
-            Some(NodeKind::Element(_))
-                | Some(NodeKind::Comment(_))
-                | Some(NodeKind::ProcessingInstruction(_))
+            doc.node_kind_tag_of(id),
+            Some(NodeKindTag::Element | NodeKindTag::Comment | NodeKindTag::ProcessingInstruction)
         ),
-        DescFilter::Elements => {
-            matches!(doc.node_kind(id), Some(NodeKind::Element(_)))
-        }
-        DescFilter::Named { ns, local } => {
-            matches!(doc.element(id), Some(e) if e.name.matches(ns.as_deref(), local))
-        }
+        DescFilter::Elements => doc.node_kind_tag_of(id) == Some(NodeKindTag::Element),
+        DescFilter::Named { ns, local } => doc
+            .element_qname_parts(id)
+            .is_some_and(|(ens, _, elocal)| ens == ns.as_deref() && elocal == local.as_str()),
     }
 }
 
@@ -3250,41 +3859,33 @@ fn postprocess_parse_options_detached(
         return;
     };
 
+    let mut modified = false;
     if remove_comments || remove_pis || strip_cdata {
         let mut stack = vec![root];
         while let Some(parent) = stack.pop() {
             let mut child = doc.first_child(parent);
             while let Some(cid) = child {
                 let next = doc.next_sibling(cid);
-                let remove = matches!(
-                    doc.node_kind(cid),
-                    Some(NodeKind::Comment(_)) if remove_comments
-                ) || matches!(
-                    doc.node_kind(cid),
-                    Some(NodeKind::ProcessingInstruction(_)) if remove_pis
-                );
+                let tag = doc.node_kind_tag_of(cid);
+                let remove = (tag == Some(NodeKindTag::Comment) && remove_comments)
+                    || (tag == Some(NodeKindTag::ProcessingInstruction) && remove_pis);
                 if remove {
                     doc.remove_child(parent, cid);
                     release_detached_subtree_payload(doc, cid);
+                    modified = true;
                     child = next;
                     continue;
                 }
 
-                let cdata_text = if strip_cdata {
-                    match doc.node_kind(cid) {
-                        Some(NodeKind::CData(text)) => Some(text.to_string()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                if let Some(text) = cdata_text {
+                if strip_cdata && tag == Some(NodeKindTag::CData) {
+                    let text = doc.text_content(cid).unwrap_or("").to_string();
                     if let Some(kind) = doc.node_kind_mut(cid) {
                         *kind = NodeKind::Text(Cow::Owned(text));
+                        modified = true;
                     }
                 }
 
-                if matches!(doc.node_kind(cid), Some(NodeKind::Element(_))) {
+                if tag == Some(NodeKindTag::Element) {
                     stack.push(cid);
                 }
                 child = next;
@@ -3292,7 +3893,7 @@ fn postprocess_parse_options_detached(
         }
     }
 
-    if remove_comments || remove_pis || strip_cdata {
+    if modified {
         coalesce_text_subtree(doc, root);
     }
 }
@@ -3304,10 +3905,10 @@ fn coalesce_text_subtree(doc: &mut UDocument<'_>, root: NodeId) {
         let mut child = doc.first_child(parent);
         while let Some(cid) = child {
             let next = doc.next_sibling(cid);
-            match doc.node_kind(cid) {
-                Some(NodeKind::Text(text)) => {
-                    let text = text.to_string();
+            match doc.node_kind_tag_of(cid) {
+                Some(NodeKindTag::Text) => {
                     if let Some(head) = run_head {
+                        let text = doc.text_content(cid).unwrap_or("").to_string();
                         if let Some(NodeKind::Text(existing)) = doc.node_kind_mut(head) {
                             existing.to_mut().push_str(&text);
                         }
@@ -3317,7 +3918,7 @@ fn coalesce_text_subtree(doc: &mut UDocument<'_>, root: NodeId) {
                         run_head = Some(cid);
                     }
                 }
-                Some(NodeKind::Element(_)) => {
+                Some(NodeKindTag::Element) => {
                     run_head = None;
                     stack.push(cid);
                 }
@@ -3330,13 +3931,6 @@ fn coalesce_text_subtree(doc: &mut UDocument<'_>, root: NodeId) {
     }
 }
 
-/// A lazy, native pre-order descendant iterator (see `Node::iter_descendants`).
-///
-/// Holds an explicit stack of node ids. Each `__next__` acquires the document
-/// lock once, then advances through the tree (pushing children, skipping
-/// non-matching nodes) until it finds the next match or the stack empties.
-/// Children are pushed in reverse so they pop in document order, giving the
-/// pre-order (parent before children) sequence lxml produces.
 #[pyclass]
 struct DescendantIterator {
     doc: SharedDoc,
@@ -3344,20 +3938,12 @@ struct DescendantIterator {
     filter: DescFilter,
 }
 
-/// Advance a pre-order descendant walk to the next node matching `filter`,
-/// returning its id, or `None` when the stack is exhausted. Shared by
-/// `DescendantIterator` (yields `Node`s) and `ProxyDescendantIterator`
-/// (yields cached `_Element` proxies). Children are pushed in reverse so
-/// they pop in document order, giving the pre-order sequence lxml produces.
 fn advance_desc_walk(
     doc: &UDocument<'_>,
     stack: &mut Vec<NodeId>,
     filter: &DescFilter,
 ) -> Option<NodeId> {
     while let Some(id) = stack.pop() {
-        // Push this node's children in reverse document order so the first
-        // child is popped next (pre-order). Done before the match check so
-        // we descend into matching nodes too.
         let start = stack.len();
         let mut child = doc.first_child(id);
         while let Some(cid) = child {
@@ -3373,17 +3959,51 @@ fn advance_desc_walk(
     None
 }
 
+fn advance_desc_walk_raw(
+    doc: &UDocument<'_>,
+    stack: &mut Vec<NodeId>,
+    mode: u8,
+    ns: Option<&str>,
+    local: &str,
+) -> Option<NodeId> {
+    while let Some(id) = stack.pop() {
+        let start = stack.len();
+        let mut child = doc.first_child(id);
+        while let Some(cid) = child {
+            stack.push(cid);
+            child = doc.next_sibling(cid);
+        }
+        stack[start..].reverse();
+
+        let matched = match mode {
+            0 => matches!(
+                doc.node_kind_tag_of(id),
+                Some(
+                    NodeKindTag::Element
+                        | NodeKindTag::Comment
+                        | NodeKindTag::ProcessingInstruction
+                )
+            ),
+            1 => doc.node_kind_tag_of(id) == Some(NodeKindTag::Element),
+            _ => doc
+                .element_qname_parts(id)
+                .is_some_and(|(ens, _, elocal)| ens == ns && elocal == local),
+        };
+        if matched {
+            return Some(id);
+        }
+    }
+    None
+}
+
 #[pymethods]
 impl DescendantIterator {
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
 
-    fn __next__(&mut self) -> PyResult<Option<Node>> {
-        let guard = self
-            .doc
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Node>> {
+        let guard = self.doc.read_gil(py);
         Ok(
             advance_desc_walk(guard.doc(), &mut self.stack, &self.filter).map(|id| Node {
                 doc: Arc::clone(&self.doc),
@@ -3394,27 +4014,140 @@ impl DescendantIterator {
 }
 
 // ---------------------------------------------------------------------------
-// ProxyDescendantIterator
+// ProxyDescendantIterator (freelist + flat compact scan + adaptive batching)
 // ---------------------------------------------------------------------------
 
-/// A lazy pre-order descendant iterator that yields identity-stable etree
-/// `_Element` proxies directly (the backing of `_Element.iter`).
-///
-/// Same native walk as `DescendantIterator`, but each `__next__` finishes in
-/// the holder's proxy cache instead of materialising a throwaway `Node`
-/// pyobject that Python then re-wraps: a cache hit allocates nothing at all,
-/// and a miss builds the `Node` + `_Element` entirely in Rust. This removes
-/// the per-match Python generator frame + `proxy()` call that made
-/// `etree.iter` ~0.5 s of the pyFF full-sign profile.
-#[pyclass]
-struct ProxyDescendantIterator {
-    holder: Py<DocHolderBase>,
-    doc: SharedDoc,
+struct DescIterState {
+    root_id: NodeId,
+    use_compact: bool,
+    compact_pos: usize,
+    compact_end: usize,
+    compact_ns_id: u16,
+    mut_gen: u64,
     stack: Vec<NodeId>,
-    filter: DescFilter,
     buffer: Vec<NodeId>,
     buffer_index: usize,
+    batch_limit: usize,
 }
+
+/// Rebuild the pre-order DFS continuation stack when a document is mutated
+/// mid-iteration while `ProxyDescendantIterator` was on the compact flat-scan
+/// path. `compact_pos` is the index immediately after the last yielded node.
+fn rebuild_dfs_stack_after_compact_mutation(
+    doc: &UDocument<'_>,
+    root_id: NodeId,
+    compact_pos: usize,
+    compact_end: usize,
+    stack: &mut Vec<NodeId>,
+) {
+    stack.clear();
+    if compact_pos <= root_id.index() {
+        stack.push(root_id);
+        return;
+    }
+    let last_id = NodeId::new(compact_pos - 1);
+    let last_attached = last_id == root_id || {
+        let mut p = doc.parent(last_id);
+        let mut ok = false;
+        while let Some(pid) = p {
+            if pid == root_id {
+                ok = true;
+                break;
+            }
+            p = doc.parent(pid);
+        }
+        ok
+    };
+
+    if last_attached {
+        // Collect ancestor chain [last_id, parent(last_id), ..., child_of_root].
+        let mut chain: Vec<NodeId> = Vec::new();
+        let mut cur = last_id;
+        while cur != root_id {
+            chain.push(cur);
+            match doc.parent(cur) {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        // Push following siblings from shallowest ancestor down to `last_id`
+        // (reversed per level so earlier siblings sit on top of the LIFO stack).
+        for &anc in chain.iter().rev() {
+            let start = stack.len();
+            let mut sib = doc.next_sibling(anc);
+            while let Some(sid) = sib {
+                stack.push(sid);
+                sib = doc.next_sibling(sid);
+            }
+            stack[start..].reverse();
+        }
+        // Push `last_id`'s children on top so its subtree is visited next.
+        let start = stack.len();
+        let mut child = doc.first_child(last_id);
+        while let Some(cid) = child {
+            stack.push(cid);
+            child = doc.next_sibling(cid);
+        }
+        stack[start..].reverse();
+        return;
+    }
+
+    // Fallback if `last_id` itself was detached: locate the first still-attached
+    // node in `compact_pos..compact_end` under `root_id` and resume from it.
+    for idx in compact_pos..compact_end {
+        let cand = NodeId::new(idx);
+        let mut p = doc.parent(cand);
+        let mut under_root = false;
+        while let Some(pid) = p {
+            if pid == root_id {
+                under_root = true;
+                break;
+            }
+            p = doc.parent(pid);
+        }
+        if under_root {
+            let mut chain: Vec<NodeId> = Vec::new();
+            let mut cur = cand;
+            while cur != root_id {
+                chain.push(cur);
+                match doc.parent(cur) {
+                    Some(p) => cur = p,
+                    None => break,
+                }
+            }
+            for &anc in chain.iter().rev() {
+                let start = stack.len();
+                let mut sib = doc.next_sibling(anc);
+                while let Some(sid) = sib {
+                    stack.push(sid);
+                    sib = doc.next_sibling(sid);
+                }
+                stack[start..].reverse();
+            }
+            stack.push(cand);
+            return;
+        }
+    }
+}
+
+/// Frozen, freelist-pooled pre-order descendant iterator yielding identity-stable
+/// `_Element` proxies with adaptive batching (`1 -> 16 -> 128`) over `CompactTree`
+/// slices and automatic DFS fallback if the document is mutated mid-iteration.
+#[pyclass(frozen, freelist = 1024)]
+struct ProxyDescendantIterator {
+    holder: Py<DocHolderBase>,
+    mode: u8,
+    tag_obj: Option<Py<PyString>>,
+    ns_end: usize,
+    local_start: usize,
+    owned_ns: Option<String>,
+    owned_local: String,
+    state: UnsafeCell<DescIterState>,
+}
+
+// SAFETY: `state` is only ever accessed from `__next__` while holding the GIL.
+unsafe impl Send for ProxyDescendantIterator {}
+unsafe impl Sync for ProxyDescendantIterator {}
 
 #[pymethods]
 impl ProxyDescendantIterator {
@@ -3422,85 +4155,132 @@ impl ProxyDescendantIterator {
         slf
     }
 
-    fn __next__(slf: &Bound<'_, Self>) -> PyResult<Option<Py<PyAny>>> {
-        const BATCH_SIZE: usize = 128;
-        let py = slf.py();
-        // Find the next matching node id under the document lock, releasing
-        // both the lock and the iterator borrow before touching the proxy
-        // cache (proxy construction may run Python code via `tp_new`).
-        let (holder, next_id) = {
-            let mut cell = slf.borrow_mut();
-            // Destructure once so the lock guard, the stack and the filter
-            // borrow disjoint fields of the same `PyRefMut`.
-            let ProxyDescendantIterator {
-                holder,
-                doc,
-                stack,
-                filter,
-                buffer,
-                buffer_index,
-            } = &mut *cell;
-            let id = if *buffer_index < buffer.len() {
-                let id = buffer[*buffer_index];
-                *buffer_index += 1;
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        let next_id = {
+            let st = unsafe { &mut *self.state.get() };
+            if st.buffer_index < st.buffer.len() {
+                let id = st.buffer[st.buffer_index];
+                st.buffer_index += 1;
                 Some(id)
             } else {
-                buffer.clear();
-                *buffer_index = 0;
-                let guard = doc
-                    .lock()
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                while buffer.len() < BATCH_SIZE {
-                    let Some(id) = advance_desc_walk(guard.doc(), stack, filter) else {
-                        break;
-                    };
-                    buffer.push(id);
-                }
-                drop(guard);
-                if buffer.is_empty() {
-                    None
+                let guard = self.holder.get().shared.read_gil(py);
+                let doc = guard.doc();
+                let (ns_slice, local_slice): (Option<&str>, &str) = match &self.tag_obj {
+                    Some(obj) => {
+                        let s = pystr_as_str(py, obj.bind(py))?;
+                        let ns = if self.ns_end > 0 {
+                            Some(&s[1..self.ns_end])
+                        } else {
+                            None
+                        };
+                        (ns, &s[self.local_start..])
+                    }
+                    None => (self.owned_ns.as_deref(), self.owned_local.as_str()),
+                };
+
+                if st.use_compact && guard.mut_gen == st.mut_gen {
+                    if st.batch_limit == 1 {
+                        let found = doc.compact_scan_next(
+                            &mut st.compact_pos,
+                            st.compact_end,
+                            self.mode,
+                            st.compact_ns_id,
+                            local_slice,
+                        );
+                        st.batch_limit = 16;
+                        found
+                    } else {
+                        st.buffer.clear();
+                        st.buffer_index = 0;
+                        doc.compact_scan_batch(
+                            &mut st.compact_pos,
+                            st.compact_end,
+                            self.mode,
+                            st.compact_ns_id,
+                            local_slice,
+                            st.batch_limit,
+                            &mut st.buffer,
+                        );
+                        st.batch_limit = (st.batch_limit * 4).min(128);
+                        if st.buffer.is_empty() {
+                            None
+                        } else {
+                            st.buffer_index = 1;
+                            Some(st.buffer[0])
+                        }
+                    }
                 } else {
-                    *buffer_index = 1;
-                    Some(buffer[0])
+                    if st.use_compact {
+                        st.use_compact = false;
+                        rebuild_dfs_stack_after_compact_mutation(
+                            doc,
+                            st.root_id,
+                            st.compact_pos,
+                            st.compact_end,
+                            &mut st.stack,
+                        );
+                    }
+                    if st.batch_limit == 1 {
+                        let found = advance_desc_walk_raw(
+                            doc,
+                            &mut st.stack,
+                            self.mode,
+                            ns_slice,
+                            local_slice,
+                        );
+                        st.batch_limit = 16;
+                        found
+                    } else {
+                        st.buffer.clear();
+                        st.buffer_index = 0;
+                        while st.buffer.len() < st.batch_limit {
+                            let Some(id) = advance_desc_walk_raw(
+                                doc,
+                                &mut st.stack,
+                                self.mode,
+                                ns_slice,
+                                local_slice,
+                            ) else {
+                                break;
+                            };
+                            st.buffer.push(id);
+                        }
+                        st.batch_limit = (st.batch_limit * 4).min(128);
+                        if st.buffer.is_empty() {
+                            None
+                        } else {
+                            st.buffer_index = 1;
+                            Some(st.buffer[0])
+                        }
+                    }
                 }
-            };
-            (holder.clone_ref(py), id)
+            }
         };
         match next_id {
-            Some(id) => {
-                let el = DocHolderBase::proxy_for_id(holder.bind(py), id.index(), None)?;
-                Ok(Some(el))
-            }
+            Some(id) => Ok(Some(DocHolderBase::proxy_for_id(
+                self.holder.bind(py),
+                id.index(),
+            )?)),
             None => Ok(None),
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// ProxyChildIterator
+// ProxyChildIterator (frozen + freelist + zero-RefCell + zero-clone_ref)
 // ---------------------------------------------------------------------------
 
-/// A lazy content-child iterator that yields identity-stable etree
-/// `_Element` proxies (the backing of `_Element.__iter__`).
-///
-/// Walks the sibling chain one hop per `__next__` instead of materialising
-/// every child's proxy up front, so early-termination patterns
-/// (`next(iter(el))`, `zip`, `any(...)`) only pay for the children they
-/// actually consume -- with the eager list, the first item of a wide element
-/// cost O(children). Full iteration stays native: each step is one sibling
-/// hop under the document lock plus a proxy-cache lookup, with no Python
-/// frame in between.
-///
-/// Like lxml, the walk follows the *live* sibling chain: restructuring the
-/// children mid-iteration redirects the remaining walk accordingly.
-#[pyclass]
+/// Frozen, freelist-pooled direct-child iterator yielding identity-stable
+/// `_Element` proxies for element, comment, and processing-instruction children.
+#[pyclass(frozen, freelist = 1024)]
 struct ProxyChildIterator {
     holder: Py<DocHolderBase>,
-    doc: SharedDoc,
-    /// The next sibling to consider (not yet filtered to content kinds);
-    /// `None` when the chain is exhausted.
-    next: Option<NodeId>,
+    next: Cell<Option<NodeId>>,
 }
+
+// SAFETY: `next` is only ever accessed from `__next__` while holding the GIL.
+unsafe impl Send for ProxyChildIterator {}
+unsafe impl Sync for ProxyChildIterator {}
 
 #[pymethods]
 impl ProxyChildIterator {
@@ -3508,42 +4288,43 @@ impl ProxyChildIterator {
         slf
     }
 
-    fn __next__(slf: &Bound<'_, Self>) -> PyResult<Option<Py<PyAny>>> {
-        let py = slf.py();
-        // Advance to the next content child (element/comment/PI -- the kinds
-        // lxml exposes as children; text/CDATA surface via .text/.tail) under
-        // the document lock, releasing both the lock and the iterator borrow
-        // before touching the proxy cache (proxy construction may run Python
-        // code via `tp_new`).
-        let (holder, found) = {
-            let mut cell = slf.borrow_mut();
-            let ProxyChildIterator { holder, doc, next } = &mut *cell;
-            let guard = doc
-                .lock()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            let mut cur = *next;
-            let mut found = None;
-            while let Some(cid) = cur {
-                cur = guard.doc().next_sibling(cid);
-                match guard.doc().node_kind(cid) {
-                    Some(NodeKind::Element(_))
-                    | Some(NodeKind::Comment(_))
-                    | Some(NodeKind::ProcessingInstruction(_)) => {
-                        found = Some(cid);
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        let Some(cid) = self.next.get() else {
+            return Ok(None);
+        };
+        let found = {
+            let guard = self.holder.get().shared.read_gil(py);
+            let doc = guard.doc();
+            let mut cur = cid;
+            let mut result = None;
+            loop {
+                let after = doc.next_sibling(cur);
+                if matches!(
+                    doc.node_kind_tag_of(cur),
+                    Some(
+                        NodeKindTag::Element
+                            | NodeKindTag::Comment
+                            | NodeKindTag::ProcessingInstruction
+                    )
+                ) {
+                    result = Some(cur);
+                    self.next.set(after);
+                    break;
+                }
+                match after {
+                    Some(n) => cur = n,
+                    None => {
+                        self.next.set(None);
                         break;
                     }
-                    _ => {}
                 }
             }
-            *next = cur;
-            drop(guard);
-            (holder.clone_ref(py), found)
+            result
         };
         match found {
             Some(id) => Ok(Some(DocHolderBase::proxy_for_id(
-                holder.bind(py),
+                self.holder.bind(py),
                 id.index(),
-                None,
             )?)),
             None => Ok(None),
         }
@@ -3709,12 +4490,12 @@ fn collect_iterparse_events(
 #[pyclass(name = "_IterParse")]
 struct IterParse {
     holder: Py<PyAny>,
+    doc: SharedDoc,
     state: Arc<Mutex<IterParseState>>,
 }
 
 struct IterParseState {
     input_events: VecDeque<IterPullEvent>,
-    doc: SharedDoc,
     stack: Vec<NodeId>,
     events: IterparseEventSet,
     remove_comments: bool,
@@ -3757,16 +4538,11 @@ impl IterStepError {
 
 type IterStepResult<T> = Result<T, IterStepError>;
 
-fn lock_iter_doc(doc: &SharedDoc) -> IterStepResult<std::sync::MutexGuard<'_, OwnedDoc>> {
-    doc.lock()
-        .map_err(|e| IterStepError::Runtime(e.to_string()))
-}
-
 impl IterParse {
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
-        input: String,
+        input: InputBacking,
         holder: Py<PyAny>,
         events: Vec<String>,
         max_depth: Option<u32>,
@@ -3784,7 +4560,7 @@ impl IterParse {
         let input_events = py
             .detach(move || {
                 collect_iterparse_events(
-                    &input,
+                    input.as_str(),
                     max_depth,
                     max_entity_expansion,
                     namespace_aware,
@@ -3795,9 +4571,9 @@ impl IterParse {
             .map_err(|e| IterStepError::Xml(e).into_pyerr(py))?;
         Ok(IterParse {
             holder,
+            doc,
             state: Arc::new(Mutex::new(IterParseState {
                 input_events,
-                doc,
                 stack: Vec::new(),
                 events: event_set,
                 remove_comments,
@@ -3813,7 +4589,7 @@ impl IterParse {
 
     fn proxy_for(&self, py: Python<'_>, id: NodeId) -> PyResult<Py<PyAny>> {
         let holder = self.holder.bind(py).cast::<DocHolderBase>()?;
-        DocHolderBase::proxy_for_id(holder, id.index(), None)
+        DocHolderBase::proxy_for_id(holder, id.index())
     }
 
     fn event_tuple(
@@ -3854,11 +4630,16 @@ impl IterParse {
 }
 
 impl IterParseState {
-    fn append_text(&mut self, text: &str, cdata: bool) -> IterStepResult<()> {
+    fn append_text(
+        &mut self,
+        detached: &DetachedDoc<OwnedDoc>,
+        text: &str,
+        cdata: bool,
+    ) -> IterStepResult<()> {
         let Some(parent) = self.stack.last().copied() else {
             return Ok(());
         };
-        let mut guard = lock_iter_doc(&self.doc)?;
+        let mut guard = detached.write();
         let merge_text = !cdata || self.strip_cdata;
         guard.with_doc_mut(|_input, doc| {
             if merge_text {
@@ -3878,8 +4659,12 @@ impl IterParseState {
         Ok(())
     }
 
-    fn append_comment(&mut self, text: &str) -> IterStepResult<NodeId> {
-        let mut guard = lock_iter_doc(&self.doc)?;
+    fn append_comment(
+        &mut self,
+        detached: &DetachedDoc<OwnedDoc>,
+        text: &str,
+    ) -> IterStepResult<NodeId> {
+        let mut guard = detached.write();
         let parent = self.stack.last().copied();
         Ok(guard.with_doc_mut(|_input, doc| {
             let id = doc.create_comment(Cow::Owned(text.to_string()));
@@ -3889,8 +4674,12 @@ impl IterParseState {
         }))
     }
 
-    fn append_pi(&mut self, pi: uppsala::ProcessingInstruction<'static>) -> IterStepResult<NodeId> {
-        let mut guard = lock_iter_doc(&self.doc)?;
+    fn append_pi(
+        &mut self,
+        detached: &DetachedDoc<OwnedDoc>,
+        pi: uppsala::ProcessingInstruction<'static>,
+    ) -> IterStepResult<NodeId> {
+        let mut guard = detached.write();
         let parent = self.stack.last().copied();
         Ok(guard.with_doc_mut(|_input, doc| {
             let id = doc.create_processing_instruction(pi.target, pi.data);
@@ -3902,11 +4691,12 @@ impl IterParseState {
 
     fn append_start(
         &mut self,
+        detached: &DetachedDoc<OwnedDoc>,
         name: UQName<'static>,
         attributes: Vec<uppsala::Attribute<'static>>,
         namespace_declarations: Vec<(Cow<'static, str>, Cow<'static, str>)>,
     ) -> IterStepResult<NodeId> {
-        let mut guard = lock_iter_doc(&self.doc)?;
+        let mut guard = detached.write();
         let parent = self.stack.last().copied();
         Ok(guard.with_doc_mut(|_input, doc| {
             let id = doc.create_element(name);
@@ -3920,7 +4710,10 @@ impl IterParseState {
         }))
     }
 
-    fn next_detached(&mut self) -> IterStepResult<Option<IterYield>> {
+    fn next_detached(
+        &mut self,
+        detached: &DetachedDoc<OwnedDoc>,
+    ) -> IterStepResult<Option<IterYield>> {
         if let Some(yielded) = self.pending.pop_front() {
             return Ok(Some(yielded));
         }
@@ -3955,7 +4748,8 @@ impl IterParseState {
                 } => {
                     let should_yield = self.events.start
                         && IterParse::qname_matches_tag(&name, self.tag.as_deref());
-                    let id = self.append_start(name, attributes, namespace_declarations)?;
+                    let id =
+                        self.append_start(detached, name, attributes, namespace_declarations)?;
                     if self.root_id.is_none() {
                         self.root_id = Some(id);
                     }
@@ -3979,14 +4773,14 @@ impl IterParseState {
                     }
                 }
                 IterPullEvent::Text { content } => {
-                    self.append_text(&content, false)?;
+                    self.append_text(detached, &content, false)?;
                 }
                 IterPullEvent::CData { content } => {
-                    self.append_text(&content, true)?;
+                    self.append_text(detached, &content, true)?;
                 }
                 IterPullEvent::Comment { content } => {
                     if !self.remove_comments {
-                        let id = self.append_comment(&content)?;
+                        let id = self.append_comment(detached, &content)?;
                         if self.events.comment {
                             self.pending.push_back(IterYield::Element {
                                 event_name: "comment",
@@ -3997,7 +4791,7 @@ impl IterParseState {
                 }
                 IterPullEvent::ProcessingInstruction { pi } => {
                     if !self.remove_pis {
-                        let id = self.append_pi(pi)?;
+                        let id = self.append_pi(detached, pi)?;
                         if self.events.pi {
                             self.pending.push_back(IterYield::Element {
                                 event_name: "pi",
@@ -4021,16 +4815,19 @@ impl IterParse {
 
     fn __next__(slf: &Bound<'_, Self>) -> PyResult<Option<Py<PyAny>>> {
         let py = slf.py();
-        let state = {
+        let (state, detached) = {
             let cell = slf.borrow();
-            Arc::clone(&cell.state)
+            (
+                Arc::clone(&cell.state),
+                DocLock::enter_detached(&cell.doc, py),
+            )
         };
         let yielded = py
             .detach(move || {
                 let mut state = state
                     .lock()
                     .map_err(|e| IterStepError::Runtime(e.to_string()))?;
-                state.next_detached()
+                state.next_detached(&detached)
             })
             .map_err(|e| e.into_pyerr(py))?;
         match yielded {
@@ -4077,6 +4874,21 @@ struct Document {
     inner: SharedDoc,
 }
 
+/// Metadata returned by `Document._inspect_enveloped_signature`:
+/// `(root_node_index, sig_node_index, root_ids, root_ns_decls, root_has_xml_attrs, sig_xml)`.
+type EnvelopedSigInfo = (
+    usize,
+    usize,
+    Vec<String>,
+    Vec<(String, String)>,
+    bool,
+    String,
+);
+
+/// Summary returned by `Document._stream_c14n`:
+/// `(root_ns_decls, root_id_matched, root_has_xml_attrs, duplicate_id)`.
+type C14nStreamSummary = (Vec<(String, String)>, bool, bool, Option<String>);
+
 #[pymethods]
 impl Document {
     /// Parse an XML string into a Document.
@@ -4103,17 +4915,14 @@ impl Document {
     #[pyo3(signature = (xml, *, max_depth=None, max_entity_expansion=None, namespace_aware=None, forbid_dtd=None, forbid_entities=None))]
     fn new(
         py: Python<'_>,
-        xml: &str,
+        xml: Bound<'_, PyString>,
         max_depth: Option<u32>,
         max_entity_expansion: Option<usize>,
         namespace_aware: Option<bool>,
         forbid_dtd: Option<bool>,
         forbid_entities: Option<bool>,
     ) -> PyResult<Self> {
-        // Copy the input to an owned String while attached to Python, so the
-        // parse below can run detached (GIL released): only owned data may
-        // cross into the detach closure.
-        let input = xml.to_string();
+        let backing = extract_str_backing(py, &xml)?;
         let parser = build_parser(
             max_depth,
             max_entity_expansion,
@@ -4121,14 +4930,10 @@ impl Document {
             forbid_dtd,
             forbid_entities,
         );
-        // Parsing is pure Rust over `input` and touches no Python objects, so
-        // release the GIL for its duration: other Python threads keep running,
-        // and N threads parsing concurrently genuinely use N cores. The PyErr
-        // is only built after re-attaching.
-        let parsed = py.detach(|| OwnedDoc::try_parse(input, |s| parser.parse(s)));
+        let parsed = py.detach(|| OwnedDoc::try_parse_backing(backing, |s| parser.parse(s)));
         let owned = parsed.map_err(|(e, _input)| xml_error_to_pyerr(e))?;
         Ok(Document {
-            inner: Arc::new(Mutex::new(owned)),
+            inner: Arc::new(DocLock::new(owned)),
         })
     }
 
@@ -4147,15 +4952,19 @@ impl Document {
     #[pyo3(signature = (data, *, max_depth=None, max_entity_expansion=None, namespace_aware=None, forbid_dtd=None, forbid_entities=None))]
     fn from_bytes(
         py: Python<'_>,
-        data: &[u8],
+        data: Bound<'_, PyAny>,
         max_depth: Option<u32>,
         max_entity_expansion: Option<usize>,
         namespace_aware: Option<bool>,
         forbid_dtd: Option<bool>,
         forbid_entities: Option<bool>,
     ) -> PyResult<Document> {
-        // Decode while attached (borrows the Python buffer); parse detached.
-        let input = decode_xml_bytes(data)?;
+        let raw = if let Ok(b) = data.cast::<PyBytes>() {
+            RawBytesInput::from_py_bytes(b).map_err(XmlWellFormednessError::new_err)?
+        } else {
+            let slice: &[u8] = data.extract()?;
+            RawBytesInput::from_slice_copy(slice).map_err(XmlWellFormednessError::new_err)?
+        };
         let parser = build_parser(
             max_depth,
             max_entity_expansion,
@@ -4163,10 +4972,22 @@ impl Document {
             forbid_dtd,
             forbid_entities,
         );
-        let parsed = py.detach(|| OwnedDoc::try_parse(input, |s| parser.parse(s)));
-        let owned = parsed.map_err(|(e, _input)| xml_error_to_pyerr(e))?;
+        enum BytesParseErr {
+            Decode(String),
+            Parse(XmlError),
+        }
+        let parsed = py.detach(move || {
+            let backing = raw.into_backing().map_err(BytesParseErr::Decode)?;
+            OwnedDoc::try_parse_backing(backing, |s| parser.parse(s))
+                .map_err(|(e, _)| BytesParseErr::Parse(e))
+        });
+        let owned = match parsed {
+            Ok(doc) => doc,
+            Err(BytesParseErr::Decode(msg)) => return Err(XmlWellFormednessError::new_err(msg)),
+            Err(BytesParseErr::Parse(e)) => return Err(xml_error_to_pyerr(e)),
+        };
         Ok(Document {
-            inner: Arc::new(Mutex::new(owned)),
+            inner: Arc::new(DocLock::new(owned)),
         })
     }
 
@@ -4174,17 +4995,14 @@ impl Document {
     #[staticmethod]
     fn empty() -> PyResult<Document> {
         Ok(Document {
-            inner: Arc::new(Mutex::new(OwnedDoc::from_owned(UDocument::new()))),
+            inner: Arc::new(DocLock::new(OwnedDoc::from_owned(UDocument::new()))),
         })
     }
 
     /// The root node of the document (the Document node itself).
     #[getter]
-    fn root(&self) -> PyResult<Node> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn root(&self, py: Python<'_>) -> PyResult<Node> {
+        let guard = self.inner.read_gil(py);
         Ok(Node {
             doc: Arc::clone(&self.inner),
             id: guard.doc().root(),
@@ -4193,11 +5011,8 @@ impl Document {
 
     /// The document element (the top-level element), or None.
     #[getter]
-    fn document_element(&self) -> PyResult<Option<Node>> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn document_element(&self, py: Python<'_>) -> PyResult<Option<Node>> {
+        let guard = self.inner.read_gil(py);
         Ok(guard.doc().document_element().map(|id| Node {
             doc: Arc::clone(&self.inner),
             id,
@@ -4208,11 +5023,8 @@ impl Document {
     ///
     /// Returns an empty string for programmatically constructed documents.
     #[getter]
-    fn input_text(&self) -> PyResult<String> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn input_text(&self, py: Python<'_>) -> PyResult<String> {
+        let guard = self.inner.read_gil(py);
         Ok(guard.input().to_owned())
     }
 
@@ -4234,14 +5046,12 @@ impl Document {
     ///
     /// The new tree is imported into the existing arena. The document element
     /// id is preserved for live root views; old descendant handles are detached.
-    fn _replace_xml(&self, py: Python<'_>, xml: &str) -> PyResult<()> {
-        let input = xml.to_string();
-        let replacement = py.detach(|| OwnedDoc::try_parse(input, |s| UParser::new().parse(s)));
+    fn _replace_xml(&self, py: Python<'_>, xml: Bound<'_, PyString>) -> PyResult<()> {
+        let backing = extract_str_backing(py, &xml)?;
+        let replacement =
+            py.detach(|| OwnedDoc::try_parse_backing(backing, |s| UParser::new().parse(s)));
         let replacement = replacement.map_err(|(error, _input)| xml_error_to_pyerr(error))?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.inner.write_gil(py);
         if guard.doc().doctype.is_some() && replacement.doc().doctype.is_none() {
             return Err(PyValueError::new_err(
                 "replacement XML omitted the document DOCTYPE; serialize with include_doctype=True",
@@ -4267,14 +5077,176 @@ impl Document {
         include_doctype: bool,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let opts = make_write_options(indent, expand_empty_elements, include_doctype);
-        let shared = Arc::clone(&self.inner);
-        let xml = py
-            .detach(|| {
-                let guard = shared.lock().map_err(|e| e.to_string())?;
-                Ok::<_, String>(guard.doc().to_xml_with_options(&opts))
-            })
-            .map_err(PyRuntimeError::new_err)?;
+        let detached = DocLock::enter_detached(&self.inner, py);
+        let xml = py.detach(move || {
+            let guard = detached.read();
+            guard.doc().to_xml_with_options(&opts)
+        });
         Ok(PyBytes::new(py, xml.as_bytes()))
+    }
+
+    /// Return the original retained UTF-8 `bytes` or `str` backing this document
+    /// without serializing when the document has never been mutated since parse.
+    ///
+    /// Returns `None` for programmatically constructed or mutated documents.
+    fn _raw_source_bytes(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        let guard = self.inner.read_gil(py);
+        if guard.mut_gen != 0 {
+            return Ok(None);
+        }
+        let doc = guard.doc();
+        if doc.node_serialized_size_hint(doc.root()) == 0 {
+            return Ok(None);
+        }
+        Ok(guard.cell.borrow_owner().raw_py_object(py))
+    }
+
+    /// Inspect a direct-child `<ds:Signature>` of the document element without
+    /// serializing the whole tree.
+    ///
+    /// Returns `(root_node_index, sig_node_index, root_ids, root_ns_decls,
+    /// root_has_xml_attrs, sig_xml)` or `None` when the document does not have
+    /// a direct-child `<ds:Signature>` on its document element.
+    fn _inspect_enveloped_signature(
+        &self,
+        py: Python<'_>,
+        id_attrs: Vec<String>,
+    ) -> PyResult<Option<EnvelopedSigInfo>> {
+        const DSIG_NS: &str = "http://www.w3.org/2000/09/xmldsig#";
+        const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+        let guard = self.inner.read_gil(py);
+        let doc = guard.doc();
+        let Some(root) = doc.document_element() else {
+            return Ok(None);
+        };
+        let mut sig_node = None;
+        let mut child = doc.first_child(root);
+        while let Some(cid) = child {
+            if let Some((ns_uri, _, local)) = doc.element_qname_parts(cid) {
+                if ns_uri == Some(DSIG_NS) && local == "Signature" {
+                    sig_node = Some(cid);
+                }
+                // Stop after inspecting the first element child (matches
+                // verify()'s "first Signature in document order" guarantee:
+                // if a prior element exists it could contain an earlier Signature).
+                break;
+            }
+            child = doc.next_sibling(cid);
+        }
+        let Some(sig_id) = sig_node else {
+            return Ok(None);
+        };
+        let mut root_ns_decls = Vec::new();
+        doc.for_each_ns_decl(root, |pfx, uri| {
+            root_ns_decls.push((pfx.to_owned(), uri.to_owned()));
+        });
+        let mut root_ids = Vec::new();
+        let mut root_has_xml_attrs = false;
+        let id_refs: Vec<&str> = id_attrs.iter().map(String::as_str).collect();
+        doc.for_each_attribute_full(root, |ns_uri, _, local, val| match ns_uri {
+            None => {
+                if id_refs.contains(&local) {
+                    root_ids.push(val.to_owned());
+                }
+            }
+            Some(XML_NS) => {
+                root_has_xml_attrs = true;
+                if local == "id" {
+                    root_ids.push(val.to_owned());
+                }
+            }
+            Some(_) => {}
+        });
+        let compact = uppsala::XmlWriteOptions::compact();
+        let sig_xml = doc.node_to_xml_with_options(sig_id, &compact);
+        Ok(Some((
+            root.index(),
+            sig_id.index(),
+            root_ids,
+            root_ns_decls,
+            root_has_xml_attrs,
+            sig_xml,
+        )))
+    }
+
+    /// Stream Canonical XML 1.0 (Inclusive or Exclusive) chunks directly from
+    /// the live document arena to `sink_callback(bytes_chunk)` without
+    /// serializing or reparsing the document.
+    ///
+    /// Returns `(root_ns_decls, root_id_matched, root_has_xml_attrs, duplicate_id)`.
+    /// Raises `XmlNamespaceError` on relative namespace URIs (forbidden by
+    /// W3C C14N 1.0), `ValueError` when the document carries a DOCTYPE/DTD, or
+    /// propagates any exception raised by `sink_callback`.
+    #[pyo3(signature = (
+        sink_callback,
+        *,
+        exclusive=true,
+        with_comments=false,
+        include_top_level_misc=false,
+        inclusive_prefixes=None,
+        skip_node_index=None,
+        id_attrs=None,
+        initial_ids=None,
+        expected_root_id=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn _stream_c14n(
+        &self,
+        py: Python<'_>,
+        sink_callback: Bound<'_, PyAny>,
+        exclusive: bool,
+        with_comments: bool,
+        include_top_level_misc: bool,
+        inclusive_prefixes: Option<Vec<String>>,
+        skip_node_index: Option<usize>,
+        id_attrs: Option<Vec<String>>,
+        initial_ids: Option<Vec<String>>,
+        expected_root_id: Option<String>,
+    ) -> PyResult<C14nStreamSummary> {
+        let cb = sink_callback.unbind();
+        let incl_owned = inclusive_prefixes.unwrap_or_default();
+        let id_owned = id_attrs.unwrap_or_default();
+        let initial_owned = initial_ids.unwrap_or_default();
+        let detached = DocLock::enter_detached(&self.inner, py);
+        let result = py
+            .detach(move || {
+                let guard = detached.read();
+                let incl_refs: Vec<&str> = incl_owned.iter().map(String::as_str).collect();
+                let id_refs: Vec<&str> = id_owned.iter().map(String::as_str).collect();
+                let initial_refs: Vec<&str> = initial_owned.iter().map(String::as_str).collect();
+                let opts = uppsala::C14nStreamOptions {
+                    exclusive,
+                    with_comments,
+                    include_top_level_misc,
+                    inclusive_prefixes: &incl_refs,
+                    skip_node: skip_node_index.map(uppsala::NodeId::new),
+                    id_attrs: &id_refs,
+                    initial_ids: &initial_refs,
+                    expected_root_id: expected_root_id.as_deref(),
+                };
+                guard
+                    .doc()
+                    .stream_c14n_chunks(&opts, |chunk| -> PyResult<()> {
+                        Python::attach(|py| {
+                            let py_bytes = PyBytes::new(py, chunk);
+                            cb.call1(py, (py_bytes,))?;
+                            Ok(())
+                        })
+                    })
+            })
+            .map_err(|err| match err {
+                uppsala::C14nStreamError::Callback(py_err) => py_err,
+                uppsala::C14nStreamError::RelativeNamespaceUri(_) => {
+                    XmlNamespaceError::new_err(err.to_string())
+                }
+                uppsala::C14nStreamError::UnsupportedDtd => PyValueError::new_err(err.to_string()),
+            })?;
+        Ok((
+            result.root_ns_decls,
+            result.root_id_matched,
+            result.root_has_xml_attrs,
+            result.duplicate_id,
+        ))
     }
 
     /// Insert an XML fragment as the first child of the document element.
@@ -4285,29 +5257,22 @@ impl Document {
     /// element proxies stay valid. This is the hook pybergshamra uses to
     /// splice a freshly computed ``<ds:Signature>`` into a signed document
     /// without serializing and reparsing the whole tree.
-    fn _prepend_fragment_xml(&self, py: Python<'_>, xml: &str) -> PyResult<()> {
-        let input = xml.to_string();
-        let fragment = py.detach(|| OwnedDoc::try_parse(input, |s| UParser::new().parse(s)));
+    fn _prepend_fragment_xml(&self, py: Python<'_>, xml: Bound<'_, PyString>) -> PyResult<()> {
+        let backing = extract_str_backing(py, &xml)?;
+        let fragment =
+            py.detach(|| OwnedDoc::try_parse_backing(backing, |s| UParser::new().parse(s)));
         let fragment = fragment.map_err(|(error, _input)| xml_error_to_pyerr(error))?;
         let fragment_root = fragment
             .doc()
             .document_element()
             .ok_or_else(|| PyValueError::new_err("fragment has no element"))?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.inner.write_gil(py);
         guard.with_doc_mut(|_input, doc| {
             let root = doc
                 .document_element()
                 .ok_or_else(|| PyValueError::new_err("document has no element"))?;
-            let imported = doc
-                .import_subtree(fragment.doc(), fragment_root)
+            doc.import_subtree_prepend(fragment.doc(), fragment_root, root)
                 .ok_or_else(|| PyValueError::new_err("cannot import fragment"))?;
-            match doc.first_child(root) {
-                Some(first) => doc.insert_before(root, imported, first),
-                None => doc.append_child(root, imported),
-            }
             Ok(())
         })
     }
@@ -4320,11 +5285,8 @@ impl Document {
     /// programmatically constructed documents. Use
     /// ``to_xml_with_options(include_doctype=True)`` to serialize it back out.
     #[getter]
-    fn doctype(&self) -> PyResult<Option<String>> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn doctype(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        let guard = self.inner.read_gil(py);
         Ok(guard.doc().doctype.as_ref().map(|dt| dt.to_string()))
     }
 
@@ -4341,23 +5303,31 @@ impl Document {
         remove_pis: bool,
         strip_cdata: bool,
     ) -> PyResult<()> {
-        let doc = Arc::clone(&self.inner);
+        if !remove_comments && !remove_pis && !strip_cdata {
+            return Ok(());
+        }
+        {
+            let guard = self.inner.read_gil(py);
+            if !guard
+                .doc()
+                .has_any_misc_kind(remove_comments, remove_pis, strip_cdata)
+            {
+                return Ok(());
+            }
+        }
+        let detached = DocLock::enter_detached(&self.inner, py);
         py.detach(move || {
-            let mut guard = doc.lock().map_err(|e| e.to_string())?;
+            let mut guard = detached.write();
             guard.with_doc_mut(|_input, doc| {
                 postprocess_parse_options_detached(doc, remove_comments, remove_pis, strip_cdata)
             });
-            Ok::<_, String>(())
-        })
-        .map_err(PyRuntimeError::new_err)
+        });
+        Ok(())
     }
 
     /// Find all elements with the given local tag name.
-    fn get_elements_by_tag_name(&self, name: &str) -> PyResult<Vec<Node>> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn get_elements_by_tag_name(&self, py: Python<'_>, name: &str) -> PyResult<Vec<Node>> {
+        let guard = self.inner.read_gil(py);
         Ok(guard
             .doc()
             .get_elements_by_tag_name(name)
@@ -4370,11 +5340,13 @@ impl Document {
     }
 
     /// Find all elements with the given namespace URI and local tag name.
-    fn get_elements_by_tag_name_ns(&self, namespace_uri: &str, name: &str) -> PyResult<Vec<Node>> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn get_elements_by_tag_name_ns(
+        &self,
+        py: Python<'_>,
+        namespace_uri: &str,
+        name: &str,
+    ) -> PyResult<Vec<Node>> {
+        let guard = self.inner.read_gil(py);
         Ok(guard
             .doc()
             .get_elements_by_tag_name_ns(namespace_uri, name)
@@ -4394,16 +5366,14 @@ impl Document {
     #[pyo3(signature = (local_name, namespace_uri=None, prefix=None))]
     fn create_element(
         &self,
+        py: Python<'_>,
         local_name: &str,
         namespace_uri: Option<&str>,
         prefix: Option<&str>,
     ) -> PyResult<Node> {
         validate_ncname(local_name, "element")?;
         let prefix = validate_qname_parts(namespace_uri, prefix)?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.inner.write_gil(py);
         let qname = match (namespace_uri, prefix) {
             (Some(ns), Some(p)) => {
                 UQName::full(p.to_string(), ns.to_string(), local_name.to_string())
@@ -4419,12 +5389,9 @@ impl Document {
     }
 
     /// Create a new text node from XML-compatible text (not yet attached to the tree).
-    fn create_text(&self, text: &str) -> PyResult<Node> {
+    fn create_text(&self, py: Python<'_>, text: &str) -> PyResult<Node> {
         check_xml_string_compatible(text)?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.inner.write_gil(py);
         let nid = guard.with_doc_mut(|_input, doc| doc.create_text(text.to_string()));
         Ok(Node {
             doc: Arc::clone(&self.inner),
@@ -4433,12 +5400,9 @@ impl Document {
     }
 
     /// Create a new comment node from XML-compatible text (not yet attached to the tree).
-    fn create_comment(&self, text: &str) -> PyResult<Node> {
+    fn create_comment(&self, py: Python<'_>, text: &str) -> PyResult<Node> {
         check_xml_string_compatible(text)?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.inner.write_gil(py);
         let nid = guard.with_doc_mut(|_input, doc| doc.create_comment(text.to_string()));
         Ok(Node {
             doc: Arc::clone(&self.inner),
@@ -4447,12 +5411,9 @@ impl Document {
     }
 
     /// Create a new CDATA section node from XML-compatible text (not yet attached to the tree).
-    fn create_cdata(&self, text: &str) -> PyResult<Node> {
+    fn create_cdata(&self, py: Python<'_>, text: &str) -> PyResult<Node> {
         check_xml_string_compatible(text)?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.inner.write_gil(py);
         let nid = guard.with_doc_mut(|_input, doc| doc.create_cdata(text.to_string()));
         Ok(Node {
             doc: Arc::clone(&self.inner),
@@ -4462,15 +5423,17 @@ impl Document {
 
     /// Create a new processing instruction node with XML-compatible data (not yet
     /// attached to the tree).
-    fn create_processing_instruction(&self, target: &str, data: Option<&str>) -> PyResult<Node> {
+    fn create_processing_instruction(
+        &self,
+        py: Python<'_>,
+        target: &str,
+        data: Option<&str>,
+    ) -> PyResult<Node> {
         validate_pi_target(target)?;
         if let Some(data) = data {
             check_xml_string_compatible(data)?;
         }
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.inner.write_gil(py);
         let nid = guard.with_doc_mut(|_input, doc| {
             doc.create_processing_instruction(
                 target.to_string(),
@@ -4487,93 +5450,31 @@ impl Document {
     ///
     /// Both node handles must come from this ``Document`` because the native
     /// DOM interprets their ``NodeId`` values in the receiver document.
-    fn append_child(&self, parent: &Node, child: &Node) -> PyResult<()> {
+    fn append_child(&self, py: Python<'_>, parent: &Node, child: &Node) -> PyResult<()> {
         ensure_node_in_document(&self.inner, parent, "parent")?;
         ensure_node_in_document(&self.inner, child, "child")?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.inner.write_gil(py);
         guard.with_doc_mut(|_input, doc| doc.append_child(parent.id, child.id));
         Ok(())
     }
 
     /// Deep-copy ``source`` (a node from a *different* Document) and its whole
     /// subtree into this document, returning the new detached node.
-    ///
-    /// `NodeId`s are document-scoped, so cross-document `append`/`deepcopy` in the
-    /// etree layer must clone rather than reparent. This does the entire subtree
-    /// copy in one native pass (uppsala `Document::import_subtree`) instead of one
-    /// FFI call per node, which was the dominant cost of pyFF's aggregation step.
-    /// The element's own namespace declarations are always copied. With
-    /// ``inherit_ns=False`` (the default) namespaces inherited from ancestors
-    /// outside the subtree are not redeclared and remain the caller's
-    /// responsibility; with ``inherit_ns=True`` every in-scope binding the
-    /// source inherits but does not declare itself is redeclared on the clone
-    /// (nearest ancestor wins), which is what cross-document ``append`` and
-    /// ``deepcopy`` in the etree layer use.
-    ///
-    /// Locks both documents, in a fixed global order (by `Arc` address) so
-    /// concurrent imports in opposite directions cannot deadlock. The source
-    /// must be a different `Document`; importing from the same document raises
-    /// ValueError (use the move/detach path instead).
     #[pyo3(signature = (source, inherit_ns=false))]
-    fn import_subtree(&self, source: &Node, inherit_ns: bool) -> PyResult<Node> {
+    fn import_subtree(&self, py: Python<'_>, source: &Node, inherit_ns: bool) -> PyResult<Node> {
         if Arc::ptr_eq(&self.inner, &source.doc) {
             return Err(PyValueError::new_err(
                 "import_subtree requires a node from a different Document",
             ));
         }
-        // Acquire both document mutexes in a fixed global order (by Arc address)
-        // so two threads importing in opposite directions (A<-B and B<-A) cannot
-        // deadlock. Only the lock order differs between branches; the tuple is
-        // always (source guard, dest guard).
-        let (src_guard, mut dst_guard) = if Arc::as_ptr(&self.inner) < Arc::as_ptr(&source.doc) {
-            let dst_guard = self
-                .inner
-                .lock()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            let src_guard = source
-                .doc
-                .lock()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            (src_guard, dst_guard)
-        } else {
-            let src_guard = source
-                .doc
-                .lock()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            let dst_guard = self
-                .inner
-                .lock()
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            (src_guard, dst_guard)
-        };
+        let (src_guard, mut dst_guard) = lock_src_read_dst_write_gil(py, &source.doc, &self.inner);
         let new_id = dst_guard
-            .with_doc_mut(|_input, doc| doc.import_subtree(src_guard.doc(), source.id))
+            .with_doc_mut(|_input, doc| {
+                doc.import_subtree_with_ns(src_guard.doc(), source.id, inherit_ns, None)
+            })
             .ok_or_else(|| {
                 PyValueError::new_err("cannot import this node (document root or attribute node)")
             })?;
-        if inherit_ns {
-            // Redeclare on the clone every in-scope binding the source inherits
-            // from ancestors outside the subtree and does not declare itself
-            // (nearest ancestor wins), so prefixed and defaulted names stay
-            // bound after a cross-document move. This replaces the etree
-            // layer's per-ancestor Python loop with one native pass.
-            let inherited = inherited_declarations_nearest_first(src_guard.doc(), source.id);
-            if !inherited.is_empty() {
-                dst_guard.with_doc_mut(|_input, doc| {
-                    if let Some(element) = doc.element_mut(new_id) {
-                        for (prefix, uri) in inherited {
-                            element.namespace_declarations.push((
-                                std::borrow::Cow::Owned(prefix),
-                                std::borrow::Cow::Owned(uri),
-                            ));
-                        }
-                    }
-                });
-            }
-        }
         Ok(Node {
             doc: Arc::clone(&self.inner),
             id: new_id,
@@ -4581,27 +5482,16 @@ impl Document {
     }
 
     /// Add or replace an `xmlns` declaration on an element node.
-    ///
-    /// `prefix=None` sets the default namespace (`xmlns="uri"`); otherwise sets
-    /// `xmlns:prefix="uri"`. The URI must be XML-compatible text. Used by the
-    /// etree layer so namespaced trees built
-    /// in memory serialize with correct namespace declarations. Raises
-    /// ValueError if `node` is not an element, or if the declaration is one the
-    /// XML Namespaces spec reserves (the `xmlns` prefix, rebinding `xml`/the XML
-    /// namespace, or declaring the `xmlns` namespace). The node handle must
-    /// come from this ``Document`` because its ``NodeId`` is document-scoped.
     #[pyo3(signature = (node, prefix, uri))]
     fn set_namespace_declaration(
         &self,
+        py: Python<'_>,
         node: &Node,
         prefix: Option<&str>,
         uri: &str,
     ) -> PyResult<()> {
         ensure_node_in_document(&self.inner, node, "node")?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.inner.write_gil(py);
         guard.with_doc_mut(|_input, doc| match doc.element_mut(node.id) {
             Some(el) => {
                 let prefix = validate_prefix(prefix)?;
@@ -4625,80 +5515,66 @@ impl Document {
     }
 
     /// Insert a child node before a reference node.
-    ///
-    /// All three node handles must come from this ``Document`` because their
-    /// ``NodeId`` values are document-scoped.
-    fn insert_before(&self, parent: &Node, new_child: &Node, reference: &Node) -> PyResult<()> {
+    fn insert_before(
+        &self,
+        py: Python<'_>,
+        parent: &Node,
+        new_child: &Node,
+        reference: &Node,
+    ) -> PyResult<()> {
         ensure_node_in_document(&self.inner, parent, "parent")?;
         ensure_node_in_document(&self.inner, new_child, "new_child")?;
         ensure_node_in_document(&self.inner, reference, "reference")?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.inner.write_gil(py);
         guard.with_doc_mut(|_input, doc| doc.insert_before(parent.id, new_child.id, reference.id));
         Ok(())
     }
 
     /// Insert a child node after a reference node.
-    ///
-    /// All three node handles must come from this ``Document`` because their
-    /// ``NodeId`` values are document-scoped.
-    fn insert_after(&self, parent: &Node, new_child: &Node, reference: &Node) -> PyResult<()> {
+    fn insert_after(
+        &self,
+        py: Python<'_>,
+        parent: &Node,
+        new_child: &Node,
+        reference: &Node,
+    ) -> PyResult<()> {
         ensure_node_in_document(&self.inner, parent, "parent")?;
         ensure_node_in_document(&self.inner, new_child, "new_child")?;
         ensure_node_in_document(&self.inner, reference, "reference")?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.inner.write_gil(py);
         guard.with_doc_mut(|_input, doc| doc.insert_after(parent.id, new_child.id, reference.id));
         Ok(())
     }
 
     /// Remove a child node from its parent.
-    ///
-    /// Both node handles must come from this ``Document`` because the native
-    /// DOM interprets their ``NodeId`` values in the receiver document.
-    fn remove_child(&self, parent: &Node, child: &Node) -> PyResult<()> {
+    fn remove_child(&self, py: Python<'_>, parent: &Node, child: &Node) -> PyResult<()> {
         ensure_node_in_document(&self.inner, parent, "parent")?;
         ensure_node_in_document(&self.inner, child, "child")?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.inner.write_gil(py);
         guard.with_doc_mut(|_input, doc| doc.remove_child(parent.id, child.id));
         Ok(())
     }
 
     /// Replace old_child with new_child under the given parent.
-    ///
-    /// All three node handles must come from this ``Document``. The native
-    /// DOM uses document-scoped ``NodeId`` values, so accepting a foreign
-    /// handle here would reinterpret that id inside the receiver document.
-    fn replace_child(&self, parent: &Node, new_child: &Node, old_child: &Node) -> PyResult<()> {
+    fn replace_child(
+        &self,
+        py: Python<'_>,
+        parent: &Node,
+        new_child: &Node,
+        old_child: &Node,
+    ) -> PyResult<()> {
         ensure_node_in_document(&self.inner, parent, "parent")?;
         ensure_node_in_document(&self.inner, new_child, "new_child")?;
         ensure_node_in_document(&self.inner, old_child, "old_child")?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.inner.write_gil(py);
         guard.with_doc_mut(|_input, doc| doc.replace_child(parent.id, new_child.id, old_child.id));
         Ok(())
     }
 
     /// Detach a node from its parent, removing it from the tree.
-    ///
-    /// The node remains valid and can be re-attached elsewhere with
-    /// append_child, insert_before, or insert_after. The node handle must come
-    /// from this ``Document`` because its ``NodeId`` is document-scoped.
-    fn detach(&self, node: &Node) -> PyResult<()> {
+    fn detach(&self, py: Python<'_>, node: &Node) -> PyResult<()> {
         ensure_node_in_document(&self.inner, node, "node")?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let mut guard = self.inner.write_gil(py);
         guard.with_doc_mut(|_input, doc| doc.detach(node.id));
         Ok(())
     }
@@ -4707,26 +5583,14 @@ impl Document {
 
     /// Serialize the document to a compact XML string.
     fn to_xml(&self, py: Python<'_>) -> PyResult<String> {
-        // Whole-document serialization is pure Rust producing a String, so it
-        // runs detached; the doc mutex is taken and released inside the
-        // closure (lock order: GIL -> doc mutex, never the reverse).
-        let shared = Arc::clone(&self.inner);
-        py.detach(|| {
-            let guard = shared.lock().map_err(|e| e.to_string())?;
-            Ok::<_, String>(guard.doc().to_xml())
-        })
-        .map_err(PyRuntimeError::new_err)
+        let detached = DocLock::enter_detached(&self.inner, py);
+        Ok(py.detach(move || {
+            let guard = detached.read();
+            guard.doc().to_xml()
+        }))
     }
 
     /// Serialize the document to an XML string with formatting options.
-    ///
-    /// Args:
-    ///     indent: Indentation string (e.g. "  " for 2-space indent), or None for compact.
-    ///     expand_empty_elements: If True, write <foo></foo> instead of <foo/>.
-    ///     include_doctype: If True, serialize the preserved ``<!DOCTYPE ...>``
-    ///         declaration (if the document had one) ahead of the root element.
-    ///         Defaults to False so a parsed DTD is not re-emitted unless the
-    ///         caller deliberately opts into round-tripping it.
     #[pyo3(signature = (indent=None, expand_empty_elements=false, include_doctype=false))]
     fn to_xml_with_options(
         &self,
@@ -4736,21 +5600,19 @@ impl Document {
         include_doctype: bool,
     ) -> PyResult<String> {
         let opts = make_write_options(indent, expand_empty_elements, include_doctype);
-        let shared = Arc::clone(&self.inner);
-        py.detach(|| {
-            let guard = shared.lock().map_err(|e| e.to_string())?;
-            Ok::<_, String>(guard.doc().to_xml_with_options(&opts))
-        })
-        .map_err(PyRuntimeError::new_err)
+        let detached = DocLock::enter_detached(&self.inner, py);
+        Ok(py.detach(move || {
+            let guard = detached.read();
+            guard.doc().to_xml_with_options(&opts)
+        }))
     }
 
     /// Write the document to a file.
     fn write_to_file(&self, py: Python<'_>, path: &str) -> PyResult<()> {
-        // Serialization + file I/O both benefit from a detached GIL.
-        let shared = Arc::clone(&self.inner);
+        let detached = DocLock::enter_detached(&self.inner, py);
         let path = path.to_string();
-        py.detach(|| {
-            let guard = shared.lock().map_err(|e| e.to_string())?;
+        py.detach(move || {
+            let guard = detached.read();
             let mut file =
                 std::fs::File::create(&path).map_err(|e| format!("Cannot create file: {}", e))?;
             guard
@@ -4764,12 +5626,9 @@ impl Document {
     // -- XPath ---------------------------------------------------------------
 
     /// Prepare the document for XPath evaluation (builds internal indices).
-    fn prepare_xpath(&self) -> PyResult<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        guard.with_doc_mut(|_input, doc| doc.prepare_xpath());
+    fn prepare_xpath(&self, py: Python<'_>) -> PyResult<()> {
+        let mut guard = self.inner.write_gil(py);
+        guard.prepare_xpath();
         Ok(())
     }
 
@@ -4779,20 +5638,15 @@ impl Document {
         self.to_xml(py)
     }
 
-    fn __repr__(&self) -> PyResult<String> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let root_el = guard.doc().document_element();
-        match root_el {
-            Some(id) => {
-                if let Some(el) = guard.doc().element(id) {
-                    Ok(format!("Document(<{}>)", el.name.prefixed_name()))
-                } else {
-                    Ok("Document(empty)".into())
-                }
-            }
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let guard = self.inner.read_gil(py);
+        let doc = guard.doc();
+        match doc.document_element() {
+            Some(id) => match doc.element_qname_parts(id) {
+                Some((_, Some(p), local)) => Ok(format!("Document(<{}:{}>)", p, local)),
+                Some((_, None, local)) => Ok(format!("Document(<{}>)", local)),
+                None => Ok("Document(empty)".into()),
+            },
             None => Ok("Document(empty)".into()),
         }
     }
@@ -4870,10 +5724,7 @@ impl XPathEvaluator {
             }
             None => None,
         };
-        let inner_doc = doc
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let inner_doc = doc.inner.read_gil(py);
         let ctx_id = context_id.unwrap_or_else(|| inner_doc.doc().root());
         let result = self
             .inner
@@ -4883,12 +5734,95 @@ impl XPathEvaluator {
         xpath_value_to_py(py, &doc.inner, result)
     }
 
+    /// Fast etree XPath evaluation: prepares XPath if needed, evaluates, and
+    /// converts node-sets directly into `_Element` proxies or `str` values in
+    /// Rust without creating throwaway `Node` wrappers or materializing `view_cache`.
+    fn evaluate_etree(
+        &self,
+        py: Python<'_>,
+        holder: &Bound<'_, DocHolderBase>,
+        node_id: usize,
+        expr: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let shared = Arc::clone(&holder.get().shared);
+        let mut guard = shared.write_gil(py);
+        guard.prepare_xpath();
+        let result = self
+            .inner
+            .evaluate(guard.doc(), NodeId::new(node_id), expr)
+            .map_err(xml_error_to_pyerr)?;
+        match result {
+            UXPathValue::Boolean(b) => {
+                drop(guard);
+                Ok(b.into_pyobject(py)?.to_owned().into_any().unbind())
+            }
+            UXPathValue::Number(n) => {
+                drop(guard);
+                Ok(n.into_pyobject(py)?.into_any().unbind())
+            }
+            UXPathValue::String(s) => {
+                drop(guard);
+                Ok(s.into_pyobject(py)?.into_any().unbind())
+            }
+            UXPathValue::NodeSet(ids) => {
+                let doc = guard.doc();
+                let mut scalars: Option<Vec<Option<Py<PyString>>>> = None;
+                for (i, &nid) in ids.iter().enumerate() {
+                    match doc.node_kind_tag_of(nid) {
+                        Some(NodeKindTag::Text | NodeKindTag::CData) => {
+                            let v = scalars
+                                .get_or_insert_with(|| (0..ids.len()).map(|_| None).collect());
+                            v[i] = Some(
+                                PyString::new(py, doc.text_content(nid).unwrap_or("")).unbind(),
+                            );
+                        }
+                        Some(NodeKindTag::Attribute) => {
+                            let v = scalars
+                                .get_or_insert_with(|| (0..ids.len()).map(|_| None).collect());
+                            v[i] = Some(
+                                PyString::new(py, doc.attribute_value(nid).unwrap_or("")).unbind(),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                drop(guard);
+                let list = PyList::empty(py);
+                match scalars {
+                    None => {
+                        for nid in ids {
+                            let proxy = DocHolderBase::proxy_for_id(holder, nid.index())?;
+                            list.append(proxy)?;
+                        }
+                    }
+                    Some(mut sc) => {
+                        for (i, nid) in ids.into_iter().enumerate() {
+                            if let Some(s) = sc[i].take() {
+                                list.append(s)?;
+                            } else {
+                                let proxy = DocHolderBase::proxy_for_id(holder, nid.index())?;
+                                list.append(proxy)?;
+                            }
+                        }
+                    }
+                }
+                Ok(list.unbind().into_any())
+            }
+        }
+    }
+
     /// Evaluate an XPath expression and return matching nodes.
     ///
     /// If a context node is supplied, it must belong to ``doc`` because XPath
     /// context ``NodeId`` values are document-scoped.
     #[pyo3(signature = (doc, expr, context=None))]
-    fn select(&self, doc: &Document, expr: &str, context: Option<&Node>) -> PyResult<Vec<Node>> {
+    fn select(
+        &self,
+        py: Python<'_>,
+        doc: &Document,
+        expr: &str,
+        context: Option<&Node>,
+    ) -> PyResult<Vec<Node>> {
         let context_id = match context {
             Some(n) => {
                 ensure_node_in_document(&doc.inner, n, "context")?;
@@ -4896,10 +5830,7 @@ impl XPathEvaluator {
             }
             None => None,
         };
-        let inner_doc = doc
-            .inner
-            .lock()
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let inner_doc = doc.inner.read_gil(py);
         let ctx_id = context_id.unwrap_or_else(|| inner_doc.doc().root());
         let nodes = self
             .inner
@@ -5039,18 +5970,12 @@ impl XsdValidator {
     ///
     /// Returns a list of ValidationError objects. An empty list means valid.
     fn validate(&self, py: Python<'_>, doc: &Document) -> PyResult<Vec<ValidationErrorPy>> {
-        // Validation walks the whole document in pure Rust: release the GIL
-        // and take the document lock inside the detached closure (lock order
-        // is always GIL -> doc mutex; the closure releases the mutex before
-        // re-attaching, so a GIL-holding thread waiting on it cannot deadlock).
-        let shared = Arc::clone(&doc.inner);
+        let detached = DocLock::enter_detached(&doc.inner, py);
         let validator = &self.inner;
-        let errors = py
-            .detach(|| {
-                let inner_doc = shared.lock().map_err(|e| e.to_string())?;
-                Ok::<_, String>(validator.validate(inner_doc.doc()))
-            })
-            .map_err(PyRuntimeError::new_err)?;
+        let errors = py.detach(move || {
+            let inner_doc = detached.read();
+            validator.validate(inner_doc.doc())
+        });
         Ok(errors
             .into_iter()
             .map(|e| ValidationErrorPy {
@@ -5062,21 +5987,15 @@ impl XsdValidator {
     }
 
     /// Validate one element natively, without an XML round trip.
-    ///
-    /// Whole-document roots needing no namespace adjustment are read directly.
-    /// Other roots and subtrees are imported into a
-    /// temporary native document so identity constraints cannot see siblings.
-    /// Inherited namespaces (including prefixes used only in QName values) are
-    /// copied with nearest-ancestor precedence. The source is never mutated.
     fn validate_node(&self, py: Python<'_>, node: &Node) -> PyResult<Vec<ValidationErrorPy>> {
-        let shared = Arc::clone(&node.doc);
+        let detached = DocLock::enter_detached(&node.doc, py);
         let id = node.id;
         let validator = &self.inner;
         let errors = py
-            .detach(|| {
-                let guard = shared.lock().map_err(|e| e.to_string())?;
+            .detach(move || {
+                let guard = detached.read();
                 let source = guard.doc();
-                if source.element(id).is_none() {
+                if source.node_kind_tag_of(id) != Some(NodeKindTag::Element) {
                     return Err("validate_node requires an element node".to_string());
                 }
                 if source.document_element() == Some(id)
@@ -5092,15 +6011,15 @@ impl XsdValidator {
                 let mut seen = std::collections::HashSet::new();
                 let mut current = Some(id);
                 while let Some(ancestor) = current {
-                    if let Some(element) = source.element(ancestor) {
-                        for (prefix, uri) in &element.namespace_declarations {
+                    if source.node_kind_tag_of(ancestor) == Some(NodeKindTag::Element) {
+                        source.for_each_ns_decl(ancestor, |prefix, uri| {
                             if seen.insert(prefix.to_string()) {
                                 declarations.push((
                                     std::borrow::Cow::Owned(prefix.to_string()),
                                     std::borrow::Cow::Owned(uri.to_string()),
                                 ));
                             }
-                        }
+                        });
                     }
                     current = source.parent(ancestor);
                 }
@@ -5161,13 +6080,12 @@ impl XsdValidator {
 
     /// Check if an XML document is valid. Returns True/False.
     fn is_valid(&self, py: Python<'_>, doc: &Document) -> PyResult<bool> {
-        let shared = Arc::clone(&doc.inner);
+        let detached = DocLock::enter_detached(&doc.inner, py);
         let validator = &self.inner;
-        py.detach(|| {
-            let inner_doc = shared.lock().map_err(|e| e.to_string())?;
-            Ok::<_, String>(validator.validate(inner_doc.doc()).is_empty())
-        })
-        .map_err(PyRuntimeError::new_err)
+        Ok(py.detach(move || {
+            let inner_doc = detached.read();
+            validator.validate(inner_doc.doc()).is_empty()
+        }))
     }
 
     /// Check if an XML string is valid. Returns True/False.
@@ -5522,17 +6440,13 @@ impl Xslt {
         string_parameters: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<String> {
         let params = xslt_parameters(parameters, string_parameters)?;
-        let shared = Arc::clone(&document.inner);
+        let detached = DocLock::enter_detached(&document.inner, py);
         let sheet = &self.inner;
-        // The transform is pure Rust over the shared DOM; release the GIL and
-        // take the document mutex inside the detached closure (GIL -> doc
-        // mutex, never the reverse -- the project-wide lock rule).
-        py.detach(|| {
-            let mut guard = shared.lock().map_err(|e| e.to_string())?;
-            guard.with_doc_mut(|_input, doc| doc.prepare_xpath());
-            Ok::<_, String>(sheet.transform_with_params(guard.doc(), &params))
+        py.detach(move || {
+            let mut guard = detached.write();
+            guard.prepare_xpath();
+            sheet.transform_with_params(guard.doc(), &params)
         })
-        .map_err(PyRuntimeError::new_err)?
         .map_err(xml_error_to_pyerr)
     }
 }
@@ -5543,8 +6457,7 @@ impl Xslt {
 
 fn shared_doc_from_holder(py: Python<'_>, holder: &Py<PyAny>) -> PyResult<SharedDoc> {
     let holder = holder.bind(py).cast::<DocHolderBase>()?;
-    let doc = holder.borrow().doc.clone_ref(py);
-    Ok(Arc::clone(&doc.bind(py).borrow().inner))
+    Ok(Arc::clone(&holder.get().shared))
 }
 
 /// Create a native pull-backed iterparse iterator from decoded XML text.
@@ -5553,7 +6466,7 @@ fn shared_doc_from_holder(py: Python<'_>, holder: &Py<PyAny>) -> PyResult<Shared
 #[allow(clippy::too_many_arguments)]
 fn iterparse_text(
     py: Python<'_>,
-    xml: &str,
+    xml: Bound<'_, PyString>,
     holder: Py<PyAny>,
     events: Vec<String>,
     max_depth: Option<u32>,
@@ -5566,9 +6479,10 @@ fn iterparse_text(
     strip_cdata: bool,
     tag: Option<String>,
 ) -> PyResult<IterParse> {
+    let backing = extract_str_backing(py, &xml)?;
     IterParse::new(
         py,
-        xml.to_string(),
+        backing,
         holder,
         events,
         max_depth,
@@ -5590,7 +6504,7 @@ fn iterparse_text(
 #[allow(clippy::too_many_arguments)]
 fn iterparse_bytes(
     py: Python<'_>,
-    data: &[u8],
+    data: Bound<'_, PyAny>,
     holder: Py<PyAny>,
     events: Vec<String>,
     max_depth: Option<u32>,
@@ -5603,10 +6517,18 @@ fn iterparse_bytes(
     strip_cdata: bool,
     tag: Option<String>,
 ) -> PyResult<IterParse> {
-    let input = decode_xml_bytes(data)?;
+    let raw = if let Ok(b) = data.cast::<PyBytes>() {
+        RawBytesInput::from_py_bytes(b).map_err(XmlWellFormednessError::new_err)?
+    } else {
+        let slice: &[u8] = data.extract()?;
+        RawBytesInput::from_slice_copy(slice).map_err(XmlWellFormednessError::new_err)?
+    };
+    let backing = py
+        .detach(move || raw.into_backing())
+        .map_err(XmlWellFormednessError::new_err)?;
     IterParse::new(
         py,
-        input,
+        backing,
         holder,
         events,
         max_depth,
@@ -5622,14 +6544,11 @@ fn iterparse_bytes(
 }
 
 /// Parse an XML string and return a Document.
-///
-/// See ``Document.__init__`` for the keyword arguments that override the
-/// safe parser defaults.
 #[pyfunction]
 #[pyo3(signature = (xml, *, max_depth=None, max_entity_expansion=None, namespace_aware=None, forbid_dtd=None, forbid_entities=None))]
 fn parse(
     py: Python<'_>,
-    xml: &str,
+    xml: Bound<'_, PyString>,
     max_depth: Option<u32>,
     max_entity_expansion: Option<usize>,
     namespace_aware: Option<bool>,
@@ -5648,14 +6567,11 @@ fn parse(
 }
 
 /// Parse XML bytes and return a Document, with automatic encoding detection.
-///
-/// See ``Document.from_bytes`` for the keyword arguments that override
-/// the safe parser defaults.
 #[pyfunction]
 #[pyo3(signature = (data, *, max_depth=None, max_entity_expansion=None, namespace_aware=None, forbid_dtd=None, forbid_entities=None))]
 fn parse_bytes(
     py: Python<'_>,
-    data: &[u8],
+    data: Bound<'_, PyAny>,
     max_depth: Option<u32>,
     max_entity_expansion: Option<usize>,
     namespace_aware: Option<bool>,
@@ -5673,18 +6589,16 @@ fn parse_bytes(
     )
 }
 
-/// One input to `parse_many`: text or bytes, extracted to owned data with the
-/// GIL held so the worker threads never touch Python buffers.
-#[derive(FromPyObject)]
-enum BatchInput {
-    Text(String),
-    Bytes(Vec<u8>),
+/// Zero-copy input item for `parse_many` / `etree_fromstring_many`.
+enum RawBatchInput {
+    Str(InputBacking),
+    Bytes(RawBytesInput),
 }
 
-/// GIL-free failure from a `parse_many` worker thread. Converted to the
-/// matching Python exception only in the attached wrap-up loop, never on a
-/// detached thread (constructing a `PyErr` without the GIL is undefined
-/// behavior).
+// SAFETY: `InputBacking` and `RawBytesInput` are both `Send`.
+unsafe impl Send for RawBatchInput {}
+
+/// GIL-free failure from a `parse_many` worker thread.
 enum BatchError {
     /// Byte decode failed (bad UTF-8 / UTF-16); becomes `XmlWellFormednessError`.
     Decode(String),
@@ -5692,11 +6606,10 @@ enum BatchError {
     Parse(XmlError),
     /// A worker panicked (a bug, not a normal failure); becomes `RuntimeError`.
     Panic(String),
+    /// Wrong Python input type (used by `etree_fromstring_many`).
+    Type(String),
 }
 
-/// Best-effort text from a caught panic payload, for per-item error messages.
-/// `panic!("...")` payloads are `&str` or `String`; anything else gets a
-/// generic description.
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         format!("worker thread panicked: {}", s)
@@ -5707,30 +6620,13 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-/// Parse many XML documents in parallel across native threads.
-///
-/// Takes a list of `str` / `bytes` items and returns a list of the same
-/// length, index-aligned with the input, where each slot is either a
-/// `Document` or an *exception object* (not raised) describing that item's
-/// parse failure -- a batch never fails wholesale; callers check
-/// `isinstance(r, Exception)` per item.
-///
-/// The whole batch runs under one GIL release: `max_threads` worker threads
-/// (default: available CPU parallelism, capped at the item count) pull items
-/// off a shared index and parse them concurrently, so N threads genuinely use
-/// N cores. Bytes items go through the same encoding auto-detection as
-/// `parse_bytes`. The remaining keyword arguments match `parse` and apply to
-/// every item.
-///
-/// .. warning::
-///    Do not source the resource-limit kwargs from untrusted input.
-///    See :class:`Document` for details.
+/// Parse many XML documents in parallel across native threads (zero-copy input).
 #[pyfunction]
 #[pyo3(signature = (items, *, max_threads=None, max_depth=None, max_entity_expansion=None, namespace_aware=None, forbid_dtd=None, forbid_entities=None))]
 #[allow(clippy::too_many_arguments)]
 fn parse_many(
     py: Python<'_>,
-    items: Vec<BatchInput>,
+    items: Bound<'_, PyAny>,
     max_threads: Option<usize>,
     max_depth: Option<u32>,
     max_entity_expansion: Option<usize>,
@@ -5740,7 +6636,28 @@ fn parse_many(
 ) -> PyResult<Vec<Py<PyAny>>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let n_items = items.len();
+    let mut raw_inputs: Vec<Mutex<Option<Result<RawBatchInput, BatchError>>>> = Vec::new();
+    for item in items.try_iter()? {
+        let item = item?;
+        if let Ok(s) = item.cast::<PyString>() {
+            raw_inputs.push(Mutex::new(Some(Ok(RawBatchInput::Str(
+                extract_str_backing(py, s)?,
+            )))));
+        } else if let Ok(b) = item.cast::<PyBytes>() {
+            let r = RawBytesInput::from_py_bytes(b)
+                .map(RawBatchInput::Bytes)
+                .map_err(BatchError::Decode);
+            raw_inputs.push(Mutex::new(Some(r)));
+        } else {
+            let slice: &[u8] = item.extract()?;
+            let r = RawBytesInput::from_slice_copy(slice)
+                .map(RawBatchInput::Bytes)
+                .map_err(BatchError::Decode);
+            raw_inputs.push(Mutex::new(Some(r)));
+        }
+    }
+
+    let n_items = raw_inputs.len();
     if n_items == 0 {
         return Ok(Vec::new());
     }
@@ -5753,12 +6670,6 @@ fn parse_many(
         })
         .min(n_items);
 
-    // The entire fan-out runs detached: workers are pure Rust over the owned
-    // inputs. Results land in per-item slots (a mutex keeps the bookkeeping
-    // trivially safe; one uncontended lock per item is noise next to a parse).
-    // Workers never touch the Python C-API: a failure is carried as a GIL-free
-    // `BatchError` and only turned into a Python exception in the wrap-up loop
-    // below, once the GIL is held again.
     let results: Vec<std::sync::Mutex<Option<Result<OwnedDoc, BatchError>>>> =
         (0..n_items).map(|_| std::sync::Mutex::new(None)).collect();
     py.detach(|| {
@@ -5766,9 +6677,6 @@ fn parse_many(
         std::thread::scope(|scope| {
             for _ in 0..n_threads {
                 scope.spawn(|| {
-                    // Each worker owns its parser; work-stealing via a shared
-                    // index handles skewed input sizes (one big aggregate among
-                    // many small fragments) better than static chunking.
                     let parser = build_parser(
                         max_depth,
                         max_entity_expansion,
@@ -5781,30 +6689,29 @@ fn parse_many(
                         if i >= n_items {
                             break;
                         }
-                        // catch_unwind keeps a panicking item (a bug in the
-                        // decode/parse path) from unwinding through
-                        // thread::scope -- which would re-panic on join and
-                        // take the whole batch, and with it the calling
-                        // Python thread, down -- degrading it to a per-item
-                        // error instead. AssertUnwindSafe is fine: on a panic
-                        // the closure's only shared state (the result slot)
-                        // is overwritten wholesale below.
+                        let raw_opt = raw_inputs[i]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take();
+                        let parser_ref = &parser;
                         let parsed: Result<OwnedDoc, BatchError> =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let input = match &items[i] {
-                                    BatchInput::Text(s) => s.clone(),
-                                    BatchInput::Bytes(b) => {
-                                        decode_xml_bytes_raw(b).map_err(BatchError::Decode)?
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                                let backing = match raw_opt {
+                                    Some(Ok(RawBatchInput::Str(b))) => b,
+                                    Some(Ok(RawBatchInput::Bytes(raw))) => {
+                                        raw.into_backing().map_err(BatchError::Decode)?
+                                    }
+                                    Some(Err(e)) => return Err(e),
+                                    None => {
+                                        return Err(BatchError::Panic(
+                                            "missing batch input".to_string(),
+                                        ))
                                     }
                                 };
-                                OwnedDoc::try_parse(input, |s| parser.parse(s))
+                                OwnedDoc::try_parse_backing(backing, |s| parser_ref.parse(s))
                                     .map_err(|(e, _input)| BatchError::Parse(e))
                             }))
                             .unwrap_or_else(|p| Err(BatchError::Panic(panic_message(p))));
-                        // Tolerate a poisoned slot rather than panicking:
-                        // poison only means some thread panicked while
-                        // holding this lock, and the Option is replaced
-                        // wholesale, so the stored value stays well-defined.
                         *results[i]
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed);
@@ -5814,18 +6721,12 @@ fn parse_many(
         });
     });
 
-    // Re-attached: wrap successes into Document pyclasses and failures into
-    // exception *objects* returned in place. Never panic here (poisoned slot,
-    // slot a worker somehow left unfilled): a panic in extension code aborts
-    // or corrupts the interpreter, so both degrade to per-item errors.
     results
         .into_iter()
         .map(|slot| {
             let outcome = slot
                 .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                // Unreachable now that workers catch panics, but kept as
-                // defense in depth: surface it as this item's error.
                 .unwrap_or_else(|| {
                     Err(BatchError::Panic(
                         "worker thread produced no result".to_string(),
@@ -5835,7 +6736,7 @@ fn parse_many(
                 Ok(dwi) => Ok(Py::new(
                     py,
                     Document {
-                        inner: Arc::new(Mutex::new(dwi)),
+                        inner: Arc::new(DocLock::new(dwi)),
                     },
                 )?
                 .into_any()),
@@ -5844,12 +6745,351 @@ fn parse_many(
                         BatchError::Decode(msg) => XmlWellFormednessError::new_err(msg),
                         BatchError::Parse(xe) => xml_error_to_pyerr(xe),
                         BatchError::Panic(msg) => PyRuntimeError::new_err(msg),
+                        BatchError::Type(msg) => PyTypeError::new_err(msg),
                     };
                     Ok(e.into_value(py).into_any())
                 }
             }
         })
         .collect()
+}
+
+fn make_etree_syntax_err(py: Python<'_>, msg: String) -> PyErr {
+    match ETREE_XML_SYNTAX_ERROR.get(py) {
+        Some(cls) => PyErr::from_type(cls.bind(py).clone(), msg),
+        None => XmlParseError::new_err(msg),
+    }
+}
+
+/// Fast native `etree.fromstring(data)` for default parser options:
+/// zero-copy buffer borrow + GIL-free AVX2 UTF-8 validation & parsing +
+/// direct `Document`/`DocHolderBase`/`_Element` creation in one FFI call.
+#[pyfunction]
+fn etree_fromstring(py: Python<'_>, data: Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    enum RawSingle {
+        Str(InputBacking),
+        Bytes(RawBytesInput),
+    }
+    let raw = if let Ok(b) = data.cast::<PyBytes>() {
+        RawSingle::Bytes(RawBytesInput::from_py_bytes(b).map_err(|m| make_etree_syntax_err(py, m))?)
+    } else if let Ok(s) = data.cast::<PyString>() {
+        RawSingle::Str(extract_str_backing(py, s)?)
+    } else if let Ok(ba) = data.cast::<pyo3::types::PyByteArray>() {
+        // SAFETY: we copy bytes while holding the GIL before releasing it.
+        let slice = unsafe { ba.as_bytes() };
+        RawSingle::Bytes(
+            RawBytesInput::from_slice_copy(slice).map_err(|m| make_etree_syntax_err(py, m))?,
+        )
+    } else {
+        let tname = data.get_type().name()?;
+        return Err(PyTypeError::new_err(format!(
+            "cannot parse from '{}'",
+            tname
+        )));
+    };
+
+    let parsed: Result<OwnedDoc, String> = py.detach(move || {
+        let backing = match raw {
+            RawSingle::Str(b) => b,
+            RawSingle::Bytes(r) => r.into_backing()?,
+        };
+        OwnedDoc::try_parse_backing(backing, |s| UParser::new().parse(s))
+            .map_err(|(e, _)| xml_error_message(&e))
+    });
+    let owned = parsed.map_err(|msg| make_etree_syntax_err(py, msg))?;
+    let Some(root_id) = owned.doc().document_element() else {
+        return Err(make_etree_syntax_err(
+            py,
+            "Document has no root element".to_string(),
+        ));
+    };
+    let shared: SharedDoc = Arc::new(DocLock::new(owned));
+    let doc_py = Py::new(
+        py,
+        Document {
+            inner: Arc::clone(&shared),
+        },
+    )?;
+    let holder = Py::new(py, DocHolderBase::from_parts(py, doc_py, shared))?;
+    DocHolderBase::proxy_for_id(holder.bind(py), root_id.index())
+}
+
+fn xml_error_message(e: &XmlError) -> String {
+    match e {
+        XmlError::Parse(pe) => format!("{}:{}: {}", pe.line, pe.column, pe.message),
+        XmlError::WellFormedness(we) => format!("{}:{}: {}", we.line, we.column, we.message),
+        XmlError::Namespace(ne) => format!("{}:{}: {}", ne.line, ne.column, ne.message),
+        XmlError::XPath(xe) => xe.message.clone(),
+        XmlError::Validation(ve) => match (ve.line, ve.column) {
+            (Some(l), Some(c)) => format!("{}:{}: {}", l, c, ve.message),
+            (Some(l), None) => format!("{}: {}", l, ve.message),
+            _ => ve.message.clone(),
+        },
+        XmlError::UnexpectedEof => "Unexpected end of input".to_string(),
+    }
+}
+
+/// Fast native `etree.fromstring_many(items, max_threads=None)` for default parser options:
+/// zero-copy parallel parsing across native threads returning root `_Element` proxies directly.
+#[pyfunction]
+#[pyo3(signature = (items, max_threads=None))]
+fn etree_fromstring_many(
+    py: Python<'_>,
+    items: Bound<'_, PyAny>,
+    max_threads: Option<usize>,
+) -> PyResult<Vec<Py<PyAny>>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut raw_inputs: Vec<Mutex<Option<Result<RawBatchInput, BatchError>>>> = Vec::new();
+    for item in items.try_iter()? {
+        let item = item?;
+        if let Ok(b) = item.cast::<PyBytes>() {
+            let r = RawBytesInput::from_py_bytes(b)
+                .map(RawBatchInput::Bytes)
+                .map_err(BatchError::Decode);
+            raw_inputs.push(Mutex::new(Some(r)));
+        } else if let Ok(s) = item.cast::<PyString>() {
+            raw_inputs.push(Mutex::new(Some(Ok(RawBatchInput::Str(
+                extract_str_backing(py, s)?,
+            )))));
+        } else if let Ok(ba) = item.cast::<pyo3::types::PyByteArray>() {
+            let slice = unsafe { ba.as_bytes() };
+            let r = RawBytesInput::from_slice_copy(slice)
+                .map(RawBatchInput::Bytes)
+                .map_err(BatchError::Decode);
+            raw_inputs.push(Mutex::new(Some(r)));
+        } else {
+            let tname = item.get_type().name()?;
+            raw_inputs.push(Mutex::new(Some(Err(BatchError::Type(format!(
+                "cannot parse from '{}'",
+                tname
+            ))))));
+        }
+    }
+
+    let n_items = raw_inputs.len();
+    if n_items == 0 {
+        return Ok(Vec::new());
+    }
+    let n_threads = max_threads
+        .filter(|&t| t > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        })
+        .min(n_items);
+
+    let results: Vec<std::sync::Mutex<Option<Result<OwnedDoc, BatchError>>>> =
+        (0..n_items).map(|_| std::sync::Mutex::new(None)).collect();
+    py.detach(|| {
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..n_threads {
+                scope.spawn(|| {
+                    let parser = UParser::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n_items {
+                            break;
+                        }
+                        let raw_opt = raw_inputs[i]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take();
+                        let parser_ref = &parser;
+                        let parsed: Result<OwnedDoc, BatchError> =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                                let backing = match raw_opt {
+                                    Some(Ok(RawBatchInput::Str(b))) => b,
+                                    Some(Ok(RawBatchInput::Bytes(raw))) => {
+                                        raw.into_backing().map_err(BatchError::Decode)?
+                                    }
+                                    Some(Err(e)) => return Err(e),
+                                    None => {
+                                        return Err(BatchError::Panic(
+                                            "missing batch input".to_string(),
+                                        ))
+                                    }
+                                };
+                                OwnedDoc::try_parse_backing(backing, |s| parser_ref.parse(s))
+                                    .map_err(|(e, _input)| BatchError::Parse(e))
+                            }))
+                            .unwrap_or_else(|p| Err(BatchError::Panic(panic_message(p))));
+                        *results[i]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed);
+                    }
+                });
+            }
+        });
+    });
+
+    let mut out = Vec::with_capacity(n_items);
+    for slot in results {
+        let outcome = slot
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(|| {
+                Err(BatchError::Panic(
+                    "worker thread produced no result".to_string(),
+                ))
+            });
+        match outcome {
+            Ok(owned) => {
+                if let Some(root_id) = owned.doc().document_element() {
+                    let shared: SharedDoc = Arc::new(DocLock::new(owned));
+                    let doc_py = Py::new(
+                        py,
+                        Document {
+                            inner: Arc::clone(&shared),
+                        },
+                    )?;
+                    let holder = Py::new(py, DocHolderBase::from_parts(py, doc_py, shared))?;
+                    let proxy = DocHolderBase::proxy_for_id(holder.bind(py), root_id.index())?;
+                    out.push(proxy);
+                } else {
+                    let e = make_etree_syntax_err(py, "Document has no root element".to_string());
+                    out.push(e.into_value(py).into_any());
+                }
+            }
+            Err(be) => {
+                let e = match be {
+                    BatchError::Decode(msg) => make_etree_syntax_err(py, msg),
+                    BatchError::Parse(xe) => make_etree_syntax_err(py, xml_error_message(&xe)),
+                    BatchError::Type(msg) => PyTypeError::new_err(msg),
+                    BatchError::Panic(msg) => PyRuntimeError::new_err(msg),
+                };
+                out.push(e.into_value(py).into_any());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Fast native `etree.Element(tag)` (when `attrib=None, nsmap=None, **extra` empty):
+/// creates a compact root document so subsequent `append()` calls stay compact-to-compact!
+#[pyfunction]
+fn etree_create_element(
+    py: Python<'_>,
+    tag: Bound<'_, PyString>,
+    ns_registry: &Bound<'_, PyDict>,
+) -> PyResult<Py<PyAny>> {
+    let s = pystr_as_str(py, &tag)?;
+    let (ns, local): (Option<&str>, &str) = if let Some(rest) = s.strip_prefix('{') {
+        let Some((uri, local)) = rest.split_once('}') else {
+            return Err(PyValueError::new_err(format!("Invalid tag name {:?}", s)));
+        };
+        if is_ascii_xml_compatible(uri) != Some(true) {
+            check_xml_string_compatible(uri)?;
+        }
+        if is_ascii_ncname(local) != Some(true) {
+            validate_ncname(local, "tag")?;
+        }
+        (if uri.is_empty() { None } else { Some(uri) }, local)
+    } else {
+        if is_ascii_ncname(s) != Some(true) {
+            validate_ncname(s, "tag")?;
+        }
+        (None, s)
+    };
+
+    let (udoc, ns_counter) = if let Some(uri) = ns {
+        let reg_pfx_obj = ns_registry.get_item(uri)?;
+        let (pfx_owned, counter): (Option<String>, usize) = match reg_pfx_obj {
+            Some(obj) => {
+                let p: String = obj.extract()?;
+                (Some(p), 0)
+            }
+            None => (None, 1),
+        };
+        let pfx = pfx_owned.as_deref().unwrap_or("ns0");
+        validate_ns_declaration(Some(pfx), uri)?;
+        (
+            UDocument::create_compact_root_element(local, Some(uri), Some(pfx), &[(pfx, uri)]),
+            counter,
+        )
+    } else {
+        (
+            UDocument::create_compact_root_element(local, None, None, &[]),
+            0,
+        )
+    };
+
+    let root_id = udoc.document_element().map(|id| id.index()).unwrap_or(1);
+    let shared: SharedDoc = Arc::new(DocLock::new(OwnedDoc::from_owned(udoc)));
+    let doc_py = Py::new(
+        py,
+        Document {
+            inner: Arc::clone(&shared),
+        },
+    )?;
+    let holder_val = DocHolderBase::from_parts(py, doc_py, shared);
+    unsafe {
+        (*holder_val.state.get()).ns_counter = ns_counter;
+    }
+    let holder = Py::new(py, holder_val)?;
+    DocHolderBase::proxy_for_id(holder.bind(py), root_id)
+}
+
+/// Fast native `etree.tostring` path: serializes directly from `_Element` into
+/// the thread-local byte scratch buffer (GIL-free, single-pass compact byte
+/// serializer + inline ASCII charrefs + O(1) bare-name check).
+/// Returns `Ok(None)` only when the rare default-namespace qualification fallback
+/// is required.
+#[pyfunction]
+fn etree_tostring(
+    py: Python<'_>,
+    el: &ElementBase,
+    pretty_print: bool,
+    as_bytes: bool,
+    ascii: bool,
+) -> PyResult<Option<Py<PyAny>>> {
+    let shared = el.shared_doc();
+    let id = NodeId::new(el.node_id.get());
+    let opts = make_write_options(if pretty_print { Some("  ") } else { None }, false, false);
+    let detached = DocLock::enter_detached(&shared, py);
+    let needs_qualify = py.detach(move || {
+        let guard = detached.read();
+        let doc = guard.doc();
+        let has_empty_xmlns = SERIALIZE_SCRATCH_BYTES.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            buf.clear();
+            doc.write_node_standalone_bytes(id, &opts, ascii && as_bytes, &mut buf);
+            if pretty_print && !buf.ends_with(b"\n") {
+                buf.push(b'\n');
+            }
+            if !doc.can_have_bare_name_under_default_ns() {
+                false
+            } else {
+                buf.windows(8).any(|w| w == b"xmlns=\"\"")
+            }
+        });
+        if !has_empty_xmlns {
+            return false;
+        }
+        let inherited_default = inherited_default_ns_of(doc, id);
+        has_bare_name_under_default_ns_doc(doc, id, inherited_default)
+    });
+    if needs_qualify {
+        SERIALIZE_SCRATCH_BYTES.with(|cell| {
+            release_scratch_bytes(&mut cell.borrow_mut());
+        });
+        return Ok(None);
+    }
+    let out = SERIALIZE_SCRATCH_BYTES.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let obj = if as_bytes {
+            PyBytes::new(py, &buf).into_any().unbind()
+        } else {
+            // SAFETY: `write_node_standalone_bytes` writes valid UTF-8.
+            let text = unsafe { std::str::from_utf8_unchecked(&buf) };
+            PyString::new(py, text).into_any().unbind()
+        };
+        release_scratch_bytes(&mut buf);
+        obj
+    });
+    Ok(Some(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -6312,7 +7552,7 @@ fn fetch_and_parse_many(
                 let doc = Py::new(
                     py,
                     Document {
-                        inner: Arc::new(Mutex::new(dwi)),
+                        inner: Arc::new(DocLock::new(dwi)),
                     },
                 )?;
                 Ok((fr, doc).into_pyobject(py)?.into_any().unbind())
@@ -6352,96 +7592,38 @@ fn build_parser(
     parser
 }
 
-/// Decode raw XML bytes to a String, auto-detecting the encoding (UTF-8 and
-/// UTF-16 LE/BE, with or without BOM). This mirrors uppsala's internal
-/// `decode_xml_bytes` so the keyword-argument code path keeps the same
-/// encoding support as the plain `parse_bytes` fast path - the `Parser`
-/// builder only accepts `&str`, so without this the only option would be a
-/// lossy UTF-8 decode that mangles UTF-16 input.
-fn decode_xml_bytes(data: &[u8]) -> PyResult<String> {
-    // GIL-holding wrapper: turns the plain-String decode error into the
-    // Python exception. Callers inside `py.detach` must use the `_raw` form
-    // instead (see `decode_xml_bytes_raw`).
-    decode_xml_bytes_raw(data).map_err(XmlWellFormednessError::new_err)
-}
-
-/// GIL-free core of [`decode_xml_bytes`]: BOM sniffing plus UTF-8/UTF-16 decode,
-/// returning a plain `String` error. This is the form that detached worker
-/// threads (`py.detach`) must call: constructing a `PyErr` there touches the
-/// Python C-API without the GIL, which is undefined behavior. The caller
-/// re-attaches and converts the error into a Python exception.
+#[cfg(feature = "net")]
 fn decode_xml_bytes_raw(data: &[u8]) -> Result<String, String> {
     if data.len() < 2 {
-        // Too short for BOM detection - assume UTF-8.
         return decode_utf8_raw(data);
     }
-
-    // Byte-order mark detection.
     if data[0] == 0xFF && data[1] == 0xFE {
-        return decode_utf16_raw(&data[2..], false); // UTF-16 LE BOM
+        return fast::decode_utf16_raw(&data[2..], false);
     }
     if data[0] == 0xFE && data[1] == 0xFF {
-        return decode_utf16_raw(&data[2..], true); // UTF-16 BE BOM
+        return fast::decode_utf16_raw(&data[2..], true);
     }
     if data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
-        // UTF-8 BOM - strip it and decode as UTF-8.
         return decode_utf8_raw(&data[3..]);
     }
-
-    // No BOM - check for UTF-16 without BOM (XML spec Appendix F).
     if data[0] == 0x00 && data[1] == 0x3C {
-        return decode_utf16_raw(data, true); // UTF-16 BE without BOM
+        return fast::decode_utf16_raw(data, true);
     }
     if data[0] == 0x3C && data[1] == 0x00 {
-        return decode_utf16_raw(data, false); // UTF-16 LE without BOM
+        return fast::decode_utf16_raw(data, false);
     }
-
-    // Default: UTF-8.
     decode_utf8_raw(data)
 }
 
-/// Validate UTF-8 bytes and copy them into a String. Borrows the slice for
-/// validation (`std::str::from_utf8`) so there is no intermediate `Vec<u8>`
-/// allocation on the common UTF-8 path - only the final owned copy. GIL-free.
+#[cfg(feature = "net")]
 fn decode_utf8_raw(bytes: &[u8]) -> Result<String, String> {
-    std::str::from_utf8(bytes)
-        .map(str::to_owned)
-        .map_err(|e| format!("1:1: Invalid UTF-8: {}", e))
-}
-
-/// Decode UTF-16 bytes (big- or little-endian) to a String. An odd-length
-/// input is rejected as malformed rather than silently dropping the trailing
-/// byte (which could truncate invalid UTF-16 into superficially valid text).
-/// GIL-free.
-fn decode_utf16_raw(bytes: &[u8], big_endian: bool) -> Result<String, String> {
-    let endian = if big_endian { "BE" } else { "LE" };
-    if !bytes.len().is_multiple_of(2) {
-        return Err(format!(
-            "1:1: Invalid UTF-16 {}: odd number of bytes",
-            endian
-        ));
-    }
-    let code_units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|chunk| {
-            if big_endian {
-                u16::from_be_bytes([chunk[0], chunk[1]])
-            } else {
-                u16::from_le_bytes([chunk[0], chunk[1]])
-            }
-        })
-        .collect();
-    String::from_utf16(&code_units).map_err(|e| format!("1:1: Invalid UTF-16 {}: {}", endian, e))
+    fast::validate_utf8_fast(bytes).map_err(|e| format!("1:1: Invalid UTF-8: {}", e))?;
+    // SAFETY: `validate_utf8_fast` verified UTF-8.
+    Ok(unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned())
 }
 
 thread_local! {
-    /// Reused serialization buffer. A fresh multi-megabyte `String` per
-    /// `tostring` is mapped and page-faulted anew on every call (the kernel
-    /// showed up at ~9% of whole-document serialization); keeping the
-    /// capacity on the thread turns that into plain writes. The GIL-released
-    /// serializer never re-enters Python, so the borrow is never contended.
-    static SERIALIZE_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
-    /// Companion buffer for the ASCII character-reference rewrite.
+    /// Reused serialization byte buffer (avoids per-call mmap/page-faults).
     static SERIALIZE_SCRATCH_BYTES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -6449,211 +7631,91 @@ thread_local! {
 /// document does not pin memory for the thread's lifetime.
 const SERIALIZE_SCRATCH_KEEP: usize = 64 << 20;
 
-/// Give the scratch buffer back after use: keep its capacity for the next
-/// call unless it grew past `SERIALIZE_SCRATCH_KEEP`, in which case drop it so
-/// the memory returns to the allocator. The contents are not cleared here;
-/// every producer clears before writing.
-fn release_scratch(buf: &mut String) {
+fn release_scratch_bytes(buf: &mut Vec<u8>) {
     if buf.capacity() > SERIALIZE_SCRATCH_KEEP {
-        *buf = String::new();
+        *buf = Vec::new();
     }
 }
 
 impl Node {
-    /// Serialize this node with inherited namespace declarations spliced in
-    /// (see `to_xml_standalone`) into the thread's scratch buffer, with the
-    /// GIL released and the document locked only for the serialization.
-    fn serialize_standalone_into_scratch(
+    /// Serialize this node standalone into `SERIALIZE_SCRATCH_BYTES` using the
+    /// single-pass compact byte serializer (with optional inline ASCII charrefs).
+    fn serialize_standalone_bytes_into_scratch(
         &self,
         py: Python<'_>,
         opts: &XmlWriteOptions,
-    ) -> PyResult<()> {
-        let shared = Arc::clone(&self.doc);
+        ascii: bool,
+    ) {
+        let detached = DocLock::enter_detached(&self.doc, py);
         let id = self.id;
-        py.detach(|| {
-            let guard = shared.lock().map_err(|e| e.to_string())?;
-            SERIALIZE_SCRATCH.with(|cell| {
+        py.detach(move || {
+            let guard = detached.read();
+            SERIALIZE_SCRATCH_BYTES.with(|cell| {
                 let mut buf = cell.borrow_mut();
                 buf.clear();
-                serialize_standalone_into(guard.doc(), id, opts, &mut buf);
+                guard
+                    .doc()
+                    .write_node_standalone_bytes(id, opts, ascii, &mut buf);
             });
-            Ok::<_, String>(())
-        })
-        .map_err(PyRuntimeError::new_err)
+        });
     }
 }
 
-/// Length of the leading run of ASCII bytes, eight bytes per step.
-///
-/// A byte is ASCII exactly when its high bit is clear, so a word-wide AND
-/// against the high-bit mask tests eight bytes at once; the tail (and the
-/// word containing the first non-ASCII byte) is finished byte by byte. A
-/// per-byte `position` scan here was 11% of the whole bytes path.
-fn ascii_run_len(bytes: &[u8]) -> usize {
-    let mut i = 0usize;
-    while i + 8 <= bytes.len() {
-        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        if word & 0x8080_8080_8080_8080 != 0 {
+/// Active default namespace URI inherited by `id` (including `id`'s own declaration),
+/// or `None` if no non-empty default namespace is in scope.
+fn inherited_default_ns_of<'d>(doc: &'d UDocument<'_>, id: NodeId) -> Option<&'d str> {
+    let mut cur = Some(id);
+    while let Some(nid) = cur {
+        if doc.node_kind_tag_of(nid) != Some(NodeKindTag::Element) {
             break;
         }
-        i += 8;
-    }
-    while i < bytes.len() && bytes[i] < 0x80 {
-        i += 1;
-    }
-    i
-}
-
-/// Append `text` to `out` with every non-ASCII character replaced by its
-/// decimal character reference (`&#233;`), byte-identical to Python's
-/// `str.encode("ascii", "xmlcharrefreplace")`. ASCII runs are copied in
-/// bulk; only the non-ASCII characters are decoded. Characters escaped by the
-/// serializer itself (`&amp;`, `&lt;`, ...) are already ASCII and pass through.
-fn charref_non_ascii(text: &str, out: &mut Vec<u8>) {
-    let bytes = text.as_bytes();
-    out.reserve(bytes.len() + bytes.len() / 8);
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let run = ascii_run_len(&bytes[i..]);
-        out.extend_from_slice(&bytes[i..i + run]);
-        i += run;
-        if i >= bytes.len() {
-            break;
-        }
-        // `text` is valid UTF-8, so a byte >= 0x80 starts a whole char.
-        let ch = text[i..].chars().next().unwrap();
-        out.extend_from_slice(b"&#");
-        out.extend_from_slice((ch as u32).to_string().as_bytes());
-        out.push(b';');
-        i += ch.len_utf8();
-    }
-}
-
-/// Serialize `id` with `opts` into `text` and splice into its start tag the
-/// namespace declarations it inherits but does not declare (see
-/// `Node::to_xml_standalone`). `text` must be empty on entry.
-fn serialize_standalone_into(
-    doc: &UDocument<'_>,
-    id: NodeId,
-    opts: &XmlWriteOptions,
-    text: &mut String,
-) {
-    text.reserve(doc.node_serialized_size_hint(id));
-    doc.write_node_to_with_options(id, text, opts)
-        .expect("writing to a String cannot fail");
-    let missing = inherited_namespace_declarations(doc, id);
-    if !missing.is_empty() {
-        if let Some(at) = open_tag_end(text) {
-            let mut decls = String::new();
-            for (prefix, uri) in missing {
-                decls.push_str(" xmlns");
-                if !prefix.is_empty() {
-                    decls.push(':');
-                    decls.push_str(prefix);
-                }
-                decls.push_str("=\"");
-                push_escaped_attr_value(&mut decls, uri);
-                decls.push('"');
+        let mut found: Option<&'d str> = None;
+        doc.for_each_ns_decl(nid, |p, u| {
+            if p.is_empty() {
+                found = Some(u);
             }
-            text.insert_str(at, &decls);
+        });
+        if let Some(uri) = found {
+            return if uri.is_empty() { None } else { Some(uri) };
         }
-    }
-}
-
-/// In-scope `(prefix, uri)` declarations `id` inherits from its element
-/// ancestors and does not redeclare itself, outermost first with inner
-/// bindings overriding outer ones in place (the order `dict(nsmap)` gives).
-/// The empty prefix is the default namespace. Empty for a document root.
-fn inherited_namespace_declarations<'d>(
-    doc: &'d UDocument<'_>,
-    id: NodeId,
-) -> Vec<(&'d str, &'d str)> {
-    let own = match doc.element(id) {
-        Some(el) => el,
-        None => return Vec::new(),
-    };
-    let mut chain: Vec<NodeId> = Vec::new();
-    let mut cur = doc.parent(id);
-    while let Some(aid) = cur {
-        if doc.element(aid).is_none() {
-            break;
-        }
-        chain.push(aid);
-        cur = doc.parent(aid);
-    }
-    if chain.is_empty() {
-        return Vec::new();
-    }
-    // Outermost ancestor first; an inner redeclaration of the same prefix
-    // overwrites the URI in place so the first-seen position is kept. That is
-    // the order `dict(element.nsmap)` produces, which the previous Python
-    // implementation emitted, so serialized output is unchanged. A linear
-    // scan is fine: real documents declare a handful of prefixes.
-    let mut scope: Vec<(&str, &str)> = Vec::new();
-    for &aid in chain.iter().rev() {
-        if let Some(el) = doc.element(aid) {
-            for (p, u) in &el.namespace_declarations {
-                match scope.iter_mut().find(|(sp, _)| *sp == p.as_ref()) {
-                    Some(slot) => slot.1 = u,
-                    None => scope.push((p, u)),
-                }
-            }
-        }
-    }
-    // Anything the element declares itself is already in its start tag.
-    scope.retain(|(p, _)| !own.namespace_declarations.iter().any(|(op, _)| op == p));
-    scope
-}
-
-/// Byte offset of the `>` (or of the `/` in `/>`) that closes the first start
-/// tag in serialized XML, skipping quoted attribute values; `None` when the
-/// text does not begin with a tag (a text or comment node, say).
-///
-/// Scanning bytes rather than chars is sound because `>`, `/` and both quote
-/// characters are ASCII and never appear inside a UTF-8 continuation
-/// sequence; the returned offset is therefore always a char boundary, as
-/// `String::insert_str` requires. The serializer escapes `>` and quotes
-/// inside attribute values, so the first unquoted `>` is the tag's end.
-fn open_tag_end(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut quote: Option<u8> = None;
-    for (i, &c) in bytes.iter().enumerate() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                }
-            }
-            None => match c {
-                b'"' | b'\'' => quote = Some(c),
-                b'>' => {
-                    return Some(if i > 0 && bytes[i - 1] == b'/' {
-                        i - 1
-                    } else {
-                        i
-                    })
-                }
-                _ => {}
-            },
-        }
+        cur = doc.parent(nid);
     }
     None
 }
 
-/// Append `value` escaped for a double-quoted attribute value, matching the
-/// etree layer's `_escape_xml_attr_value` table.
-fn push_escaped_attr_value(out: &mut String, value: &str) {
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            '<' => out.push_str("&lt;"),
-            '\t' => out.push_str("&#9;"),
-            '\n' => out.push_str("&#10;"),
-            '\r' => out.push_str("&#13;"),
-            c => out.push(c),
+/// Does any element in `root`'s subtree carry a bare name (no prefix and no
+/// namespace) while a non-empty default namespace is in effect?
+fn has_bare_name_under_default_ns_doc(
+    doc: &UDocument<'_>,
+    root: NodeId,
+    inherited_default: Option<&str>,
+) -> bool {
+    let initial = inherited_default.filter(|s| !s.is_empty());
+    if !doc.can_have_bare_name_under_default_ns() && initial.is_none() {
+        return false;
+    }
+    let mut stack: Vec<(NodeId, Option<&str>)> = vec![(root, initial)];
+    while let Some((id, mut default_ns)) = stack.pop() {
+        let Some((ns, pfx, _local)) = doc.element_qname_parts(id) else {
+            continue;
+        };
+        doc.for_each_ns_decl(id, |p, u| {
+            if p.is_empty() {
+                default_ns = if u.is_empty() { None } else { Some(u) };
+            }
+        });
+        if default_ns.is_some() && pfx.is_none() && ns.is_none() {
+            return true;
+        }
+        let mut child = doc.first_child(id);
+        while let Some(cid) = child {
+            if doc.node_kind_tag_of(cid) == Some(NodeKindTag::Element) {
+                stack.push((cid, default_ns));
+            }
+            child = doc.next_sibling(cid);
         }
     }
+    false
 }
 
 fn make_write_options(
@@ -6695,7 +7757,9 @@ fn _pyuppsala(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Document>()?;
     m.add_class::<Node>()?;
     m.add_class::<ElementBase>()?;
+    m.add("_ElementBase", m.py().get_type::<ElementBase>())?;
     m.add_class::<DocHolderBase>()?;
+    m.add_class::<EmptyIterator>()?;
     m.add_class::<IterParse>()?;
     m.add_class::<QName>()?;
     m.add_class::<Attribute>()?;
@@ -6711,6 +7775,10 @@ fn _pyuppsala(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parse, m)?)?;
     m.add_function(wrap_pyfunction!(parse_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(parse_many, m)?)?;
+    m.add_function(wrap_pyfunction!(etree_fromstring, m)?)?;
+    m.add_function(wrap_pyfunction!(etree_fromstring_many, m)?)?;
+    m.add_function(wrap_pyfunction!(etree_create_element, m)?)?;
+    m.add_function(wrap_pyfunction!(etree_tostring, m)?)?;
     m.add_function(wrap_pyfunction!(iterparse_text, m)?)?;
     m.add_function(wrap_pyfunction!(iterparse_bytes, m)?)?;
     #[cfg(feature = "net")]
@@ -6720,6 +7788,7 @@ fn _pyuppsala(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(fetch_and_parse_many, m)?)?;
     }
     m.add_function(wrap_pyfunction!(_register_element_helpers, m)?)?;
+    m.add_function(wrap_pyfunction!(_register_element_cold_methods, m)?)?;
     m.add_function(wrap_pyfunction!(_register_etree_exceptions, m)?)?;
     m.add_function(wrap_pyfunction!(_register_element_type, m)?)?;
 

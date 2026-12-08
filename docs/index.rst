@@ -5,7 +5,7 @@ pyuppsala documentation
 <https://crates.io/crates/uppsala>`_ XML library -- a zero-dependency,
 pure-Rust implementation of XML 1.0, Namespaces, XPath 1.0, and XSD validation.
 
-pyuppsala 0.13.1 uses Uppsala 0.12.1.
+pyuppsala 0.13.2 uses Uppsala 0.12.2.
 
 Features
 --------
