@@ -24,7 +24,7 @@ use uppsala::parser::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_ENTITY_DEPTH, DEFAULT_MAX_E
 use uppsala::pull::{PullEvent as UPullEvent, PullParser as UPullParser};
 use uppsala::writer::XmlWriter as UXmlWriter;
 use uppsala::xpath::{XPathEvaluator as UXPathEvaluator, XPathValue as UXPathValue};
-use uppsala::xsd::XsdValidator as UXsdValidator;
+use uppsala::xsd::{XsdOptions as UXsdOptions, XsdValidator as UXsdValidator};
 use uppsala::{Document as UDocument, XmlError, XmlResult};
 
 type NativeDoc<'a> = UDocument<'a>;
@@ -871,22 +871,33 @@ impl Node {
         prefix: Option<&str>,
     ) -> PyResult<Option<String>> {
         let mut guard = self.doc.write_gil(py)?;
-        guard.with_doc_mut(|_input, doc| match doc.element_mut(self.id) {
-            Some(el) => {
-                validate_ncname(name, "attribute")?;
-                check_xml_string_compatible(value)?;
-                let prefix = validate_qname_parts(namespace_uri, prefix)?;
-                let qname = match (namespace_uri, prefix) {
-                    (Some(ns), Some(p)) => {
-                        UQName::full(p.to_string(), ns.to_string(), name.to_string())
-                    }
-                    (Some(ns), None) => UQName::with_namespace(ns.to_string(), name.to_string()),
-                    _ => UQName::local(name.to_string()),
-                };
-                let old = el.set_attribute(qname, std::borrow::Cow::Owned(value.to_string()));
-                Ok(old.map(|s| s.to_string()))
+        guard.with_doc_mut(|_input, doc| {
+            if doc.node_kind_tag_of(self.id) != Some(NodeKindTag::Element) {
+                return Err(PyValueError::new_err("Node is not an element"));
             }
-            None => Err(PyValueError::new_err("Node is not an element")),
+            validate_ncname(name, "attribute")?;
+            check_xml_string_compatible(value)?;
+            let prefix = validate_qname_parts(namespace_uri, prefix)?;
+            if let Ok(old) = doc.set_attribute_compact(self.id, name, namespace_uri, prefix, value)
+            {
+                return Ok(old);
+            }
+            match doc.element_mut(self.id) {
+                Some(el) => {
+                    let qname = match (namespace_uri, prefix) {
+                        (Some(ns), Some(p)) => {
+                            UQName::full(p.to_string(), ns.to_string(), name.to_string())
+                        }
+                        (Some(ns), None) => {
+                            UQName::with_namespace(ns.to_string(), name.to_string())
+                        }
+                        _ => UQName::local(name.to_string()),
+                    };
+                    let old = el.set_attribute(qname, std::borrow::Cow::Owned(value.to_string()));
+                    Ok(old.map(|s| s.to_string()))
+                }
+                None => Err(PyValueError::new_err("Node is not an element")),
+            }
         })
     }
 
@@ -899,15 +910,20 @@ impl Node {
         namespace_uri: Option<&str>,
     ) -> PyResult<Option<String>> {
         let mut guard = self.doc.write_gil(py)?;
-        guard.with_doc_mut(|_input, doc| match doc.element_mut(self.id) {
-            Some(el) => {
-                let pos = el.attributes.iter().position(|a| {
-                    a.name.local_name.as_ref() == name
-                        && a.name.namespace_uri.as_deref() == namespace_uri
-                });
-                Ok(pos.map(|i| el.attributes.remove(i).value.into_owned()))
+        guard.with_doc_mut(|_input, doc| {
+            if let Ok(old) = doc.remove_attribute_compact(self.id, name, namespace_uri) {
+                return Ok(old);
             }
-            None => Err(PyValueError::new_err("Node is not an element")),
+            match doc.element_mut(self.id) {
+                Some(el) => {
+                    let pos = el.attributes.iter().position(|a| {
+                        a.name.local_name.as_ref() == name
+                            && a.name.namespace_uri.as_deref() == namespace_uri
+                    });
+                    Ok(pos.map(|i| el.attributes.remove(i).value.into_owned()))
+                }
+                None => Err(PyValueError::new_err("Node is not an element")),
+            }
         })
     }
 
@@ -1959,10 +1975,7 @@ impl ElementBase {
         let (ns, local) = split_etree_key_py(&key)?;
         let (holder, id) = self.snapshot_holder_and_id(py);
         let guard = holder.get().shared.read_gil(py)?;
-        match guard
-            .doc()
-            .get_attribute_exact(id, ns.as_deref(), &local)
-        {
+        match guard.doc().get_attribute_exact(id, ns.as_deref(), &local) {
             Some(v) => Ok(PyString::new(py, v).into_any().unbind()),
             None => Ok(default.unwrap_or_else(|| py.None())),
         }
@@ -2677,6 +2690,390 @@ impl ElementBase {
             self.append(py, item?)?;
         }
         Ok(())
+    }
+
+    /// Clone and append every element in `elements` directly into this
+    /// element's document in a single GIL-released pass, without mutating or
+    /// detaching the source elements and without allocating intermediate
+    /// per-element documents (replaces `t.extend(copy.deepcopy(e) for e in xs)`).
+    fn extend_copies(&self, py: Python<'_>, elements: Bound<'_, PyAny>) -> PyResult<()> {
+        let dst_holder = self.holder_py().clone_ref(py);
+        let dst_id = NodeId::new(self.node_id.get());
+        let dst_shared = Arc::clone(&dst_holder.get().shared);
+
+        let mut items: Vec<(Arc<DocLock<OwnedDoc>>, NodeId)> = Vec::new();
+        for item in elements.try_iter()? {
+            let obj = item?;
+            let Ok(src_el) = obj.cast::<ElementBase>() else {
+                let tname = obj.get_type().name()?;
+                return Err(PyTypeError::new_err(format!(
+                    "Argument must be an Element, got {}",
+                    tname
+                )));
+            };
+            let src_ref = src_el.get();
+            let src_holder = src_ref.holder_py().clone_ref(py);
+            let src_id = NodeId::new(src_ref.node_id.get());
+            let src_shared = Arc::clone(&src_holder.get().shared);
+            items.push((src_shared, src_id));
+        }
+        if items.is_empty() {
+            return Ok(());
+        }
+
+        let any_same = items.iter().any(|(s, _)| Arc::ptr_eq(s, &dst_shared));
+        if any_same {
+            for (src_shared, src_id) in items {
+                if Arc::ptr_eq(&src_shared, &dst_shared) {
+                    let mut tmp = UDocument::new();
+                    let tmp_root = {
+                        let g = dst_shared.read_gil(py)?;
+                        let sdoc = g.doc();
+                        let rid = tmp
+                            .import_subtree_with_ns(sdoc, src_id, true, None)
+                            .ok_or_else(|| PyValueError::new_err("cannot copy this node"))?;
+                        tmp.append_child(tmp.root(), rid);
+                        rid
+                    };
+                    let mut dst_guard = dst_shared.write_gil(py)?;
+                    dst_guard
+                        .with_doc_mut(|_input, ddoc| {
+                            ddoc.import_subtree_with_ns(&tmp, tmp_root, true, Some(dst_id))
+                        })
+                        .ok_or_else(|| PyValueError::new_err("cannot copy this node"))?;
+                } else {
+                    let (src_guard, mut dst_guard) =
+                        lock_src_read_dst_write_gil(py, &src_shared, &dst_shared)?;
+                    let sdoc = src_guard.doc();
+                    dst_guard
+                        .with_doc_mut(|_input, ddoc| {
+                            ddoc.import_subtree_with_ns(sdoc, src_id, true, Some(dst_id))
+                        })
+                        .ok_or_else(|| PyValueError::new_err("cannot copy this node"))?;
+                }
+            }
+            return Ok(());
+        }
+
+        let dst_detached = DocLock::enter_detached(&dst_shared, py)?;
+        let src_detached: Vec<(DetachedDoc<OwnedDoc>, NodeId)> = items
+            .into_iter()
+            .map(|(s, id)| Ok((DocLock::enter_detached(&s, py)?, id)))
+            .collect::<PyResult<_>>()?;
+
+        enum ExtendCopyErr {
+            Lock(&'static str),
+            InvalidNode,
+        }
+
+        py.detach(move || -> Result<(), ExtendCopyErr> {
+            let mut dst_guard = dst_detached.try_write().map_err(ExtendCopyErr::Lock)?;
+            dst_guard.with_doc_mut(|_input, ddoc| -> Result<(), ExtendCopyErr> {
+                // Pre-reserve destination compact arena across all sources once
+                // so large aggregates (e.g. 10k+ SAML entities) avoid repeated
+                // 100 MB vector reallocations.
+                let (mut nodes, mut attrs, mut ns_decls, mut ns_ranges, mut owned_bytes) =
+                    (0usize, 0usize, 0usize, 0usize, 0usize);
+                for (src_lock, src_id) in &src_detached {
+                    let src_guard = src_lock.try_read().map_err(ExtendCopyErr::Lock)?;
+                    if let Some((n, a, nd, nr, ob)) =
+                        src_guard.doc().compact_import_size_hint(*src_id)
+                    {
+                        nodes = nodes.saturating_add(n);
+                        attrs = attrs.saturating_add(a);
+                        ns_decls = ns_decls.saturating_add(nd);
+                        ns_ranges = ns_ranges.saturating_add(nr);
+                        owned_bytes = owned_bytes.saturating_add(ob);
+                    }
+                }
+                ddoc.reserve_for_compact_imports(nodes, attrs, ns_decls, ns_ranges, owned_bytes);
+
+                let mut cache = uppsala::CompactImportCache::new();
+                for (src_lock, src_id) in &src_detached {
+                    let src_guard = src_lock.try_read().map_err(ExtendCopyErr::Lock)?;
+                    let sdoc = src_guard.doc();
+                    ddoc.import_subtree_with_ns_cached(
+                        sdoc,
+                        *src_id,
+                        true,
+                        Some(dst_id),
+                        &mut cache,
+                    )
+                    .ok_or(ExtendCopyErr::InvalidNode)?;
+                }
+                Ok(())
+            })
+        })
+        .map_err(|err| match err {
+            ExtendCopyErr::Lock(msg) => lock_err_to_pyerr(msg),
+            ExtendCopyErr::InvalidNode => PyValueError::new_err("cannot copy this node"),
+        })?;
+        Ok(())
+    }
+
+    /// Find all elements matching Clark `tag` in `self`'s subtree (without
+    /// descending into matched elements — matching SAML `iter_entities`) and
+    /// return each one as an independent standalone `_Element` copy. Clones
+    /// large batches in parallel with the GIL released.
+    fn clone_matching_elements(
+        &self,
+        py: Python<'_>,
+        tag: Bound<'_, PyAny>,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        let (want_ns, want_local) = split_etree_key_py(&tag)?;
+        let shared = self.shared_doc();
+        let start = NodeId::new(self.node_id.get());
+        let detached = DocLock::enter_detached(&shared, py)?;
+
+        let cloned: Vec<(UDocument<'static>, usize)> = py
+            .detach(
+                move || -> Result<Vec<(UDocument<'static>, usize)>, String> {
+                    let guard = detached.try_read().map_err(str::to_owned)?;
+                    let doc = guard.doc();
+                    let mut matches: Vec<NodeId> = Vec::new();
+                    let mut stack: Vec<NodeId> = vec![start];
+                    while let Some(nid) = stack.pop() {
+                        if let Some((ns, _pfx, local)) = doc.element_qname_parts(nid) {
+                            if local == want_local && ns == want_ns.as_deref() {
+                                matches.push(nid);
+                                continue;
+                            }
+                            // Push children in reverse so pre-order is preserved.
+                            let mut cur = doc.last_child(nid);
+                            while let Some(cid) = cur {
+                                if doc.node_kind_tag_of(cid) == Some(NodeKindTag::Element) {
+                                    stack.push(cid);
+                                }
+                                cur = doc.previous_sibling(cid);
+                            }
+                        }
+                    }
+                    if matches.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let num_threads = std::thread::available_parallelism()
+                        .map(|p| p.get())
+                        .unwrap_or(1)
+                        .clamp(1, 4);
+                    if matches.len() >= 32 && num_threads > 1 {
+                        let chunk_size = matches.len().div_ceil(num_threads);
+                        let chunks: Result<Vec<Vec<(UDocument<'static>, usize)>>, String> =
+                            std::thread::scope(|s| {
+                                let mut handles = Vec::with_capacity(num_threads);
+                                for chunk in matches.chunks(chunk_size) {
+                                    handles.push(s.spawn(move || {
+                                        let mut local_out = Vec::with_capacity(chunk.len());
+                                        for &nid in chunk {
+                                            let (cdoc, new_id) = doc
+                                                .clone_subtree_as_document(nid, true)
+                                                .ok_or_else(|| {
+                                                    "cannot clone element".to_string()
+                                                })?;
+                                            local_out.push((cdoc, new_id.index()));
+                                        }
+                                        Ok::<_, String>(local_out)
+                                    }));
+                                }
+                                let mut all = Vec::with_capacity(handles.len());
+                                for h in handles {
+                                    all.push(
+                                        h.join()
+                                            .map_err(|_| "clone worker panicked".to_string())??,
+                                    );
+                                }
+                                Ok(all)
+                            });
+                        let mut out = Vec::with_capacity(matches.len());
+                        for part in chunks? {
+                            out.extend(part);
+                        }
+                        Ok(out)
+                    } else {
+                        let mut out = Vec::with_capacity(matches.len());
+                        for nid in matches {
+                            let (cdoc, new_id) = doc
+                                .clone_subtree_as_document(nid, true)
+                                .ok_or_else(|| "cannot clone element".to_string())?;
+                            out.push((cdoc, new_id.index()));
+                        }
+                        Ok(out)
+                    }
+                },
+            )
+            .map_err(PyRuntimeError::new_err)?;
+
+        let mut result = Vec::with_capacity(cloned.len());
+        for (cdoc, new_nid) in cloned {
+            let shared = Arc::new(DocLock::new(OwnedDoc::from_owned(cdoc)));
+            let doc_py = Py::new(
+                py,
+                Document {
+                    inner: Arc::clone(&shared),
+                },
+            )?;
+            let new_holder = Bound::new(py, DocHolderBase::from_parts(py, doc_py, shared))?;
+            result.push(DocHolderBase::proxy_for_id(&new_holder, new_nid)?);
+        }
+        Ok(result)
+    }
+
+    /// Single-pass zero-materialization check returning `True` if any node in
+    /// `self`'s subtree matches:
+    /// - an element whose Clark tag is in `tags`, OR
+    /// - an element carrying an attribute whose Clark name is in `attrs`, OR
+    /// - an element whose Clark tag is in `nonempty_tags` whose first direct
+    ///   text/CDATA node child is missing or whitespace-only, OR
+    /// - a processing-instruction node when `match_pi` is `True`.
+    fn fast_has_any_match(
+        &self,
+        py: Python<'_>,
+        tags: Vec<Bound<'_, PyAny>>,
+        attrs: Vec<Bound<'_, PyAny>>,
+        nonempty_tags: Vec<Bound<'_, PyAny>>,
+        match_pi: bool,
+    ) -> PyResult<bool> {
+        let want_tags: Vec<(Option<String>, String)> = tags
+            .iter()
+            .map(split_etree_key_py)
+            .collect::<PyResult<_>>()?;
+        let want_attrs: Vec<(Option<String>, String)> = attrs
+            .iter()
+            .map(split_etree_key_py)
+            .collect::<PyResult<_>>()?;
+        let want_nonempty: Vec<(Option<String>, String)> = nonempty_tags
+            .iter()
+            .map(split_etree_key_py)
+            .collect::<PyResult<_>>()?;
+        let shared = self.shared_doc();
+        let start = NodeId::new(self.node_id.get());
+        let detached = DocLock::enter_detached(&shared, py)?;
+        py.detach(move || {
+            let guard = detached.try_read()?;
+            let doc = guard.doc();
+            let mut stack: Vec<NodeId> = vec![start];
+            while let Some(nid) = stack.pop() {
+                match doc.node_kind_tag_of(nid) {
+                    Some(NodeKindTag::ProcessingInstruction) => {
+                        if match_pi {
+                            return Ok(true);
+                        }
+                    }
+                    Some(NodeKindTag::Element) => {
+                        if let Some((ns, _pfx, local)) = doc.element_qname_parts(nid) {
+                            if want_tags
+                                .iter()
+                                .any(|(wn, wl)| wl == local && wn.as_deref() == ns)
+                            {
+                                return Ok(true);
+                            }
+                            if !want_nonempty.is_empty()
+                                && want_nonempty
+                                    .iter()
+                                    .any(|(wn, wl)| wl == local && wn.as_deref() == ns)
+                            {
+                                let mut first_text_empty = true;
+                                for cid in doc.children_iter(nid) {
+                                    if matches!(
+                                        doc.node_kind_tag_of(cid),
+                                        Some(NodeKindTag::Text | NodeKindTag::CData)
+                                    ) {
+                                        first_text_empty = doc
+                                            .text_content(cid)
+                                            .map_or(true, |s| s.trim().is_empty());
+                                        break;
+                                    }
+                                }
+                                if first_text_empty {
+                                    return Ok(true);
+                                }
+                            }
+                            if !want_attrs.is_empty() && doc.has_attributes(nid) {
+                                let mut matched_attr = false;
+                                doc.for_each_attribute_full(nid, |a_ns, _a_pfx, a_local, _val| {
+                                    if !matched_attr
+                                        && want_attrs
+                                            .iter()
+                                            .any(|(wn, wl)| wl == a_local && wn.as_deref() == a_ns)
+                                    {
+                                        matched_attr = true;
+                                    }
+                                });
+                                if matched_attr {
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                        for cid in doc.children_iter(nid) {
+                            match doc.node_kind_tag_of(cid) {
+                                Some(NodeKindTag::Element) => stack.push(cid),
+                                Some(NodeKindTag::ProcessingInstruction) if match_pi => {
+                                    return Ok(true);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(false)
+        })
+        .map_err(lock_err_to_pyerr)
+    }
+
+    /// Return all distinct namespace declaration URIs in scope on this element
+    /// or declared on any descendant element, in a single zero-proxy Rust walk.
+    fn all_namespace_uris(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        let (holder, root_id) = self.snapshot_holder_and_id(py);
+        let detached = DocLock::enter_detached(&holder.get().shared, py)?;
+        let uris = py
+            .detach(move || -> Result<Vec<String>, &'static str> {
+                let guard = detached.try_read()?;
+                let doc = guard.doc();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut out: Vec<String> = Vec::new();
+                // Effective ancestor bindings in scope on root_id (innermost wins).
+                let mut bound_prefixes: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut cur = Some(root_id);
+                while let Some(anc) = cur {
+                    if doc.node_kind_tag_of(anc) == Some(NodeKindTag::Element) {
+                        doc.for_each_ns_decl(anc, |p, u| {
+                            if !bound_prefixes.contains(p) {
+                                bound_prefixes.insert(p.to_string());
+                                if !u.is_empty() && !seen.contains(u) {
+                                    seen.insert(u.to_string());
+                                    out.push(u.to_string());
+                                }
+                            }
+                        });
+                        cur = doc.parent(anc);
+                    } else {
+                        break;
+                    }
+                }
+                // Iterative DFS over descendants of root_id.
+                let mut stack: Vec<NodeId> = doc
+                    .children_iter(root_id)
+                    .filter(|&c| doc.node_kind_tag_of(c) == Some(NodeKindTag::Element))
+                    .collect();
+                while let Some(id) = stack.pop() {
+                    doc.for_each_ns_decl(id, |_p, u| {
+                        if !u.is_empty() && !seen.contains(u) {
+                            seen.insert(u.to_string());
+                            out.push(u.to_string());
+                        }
+                    });
+                    for child in doc.children_iter(id) {
+                        if doc.node_kind_tag_of(child) == Some(NodeKindTag::Element) {
+                            stack.push(child);
+                        }
+                    }
+                }
+                Ok(out)
+            })
+            .map_err(lock_err_to_pyerr)?;
+        Ok(uris)
     }
 
     /// Fast native `find` for common ElementPath queries, falling back to ElementPath.
@@ -5985,13 +6382,23 @@ struct XsdValidator {
 impl XsdValidator {
     /// Create a validator from an XSD schema string.
     #[new]
-    fn new(py: Python<'_>, schema_xml: &str) -> PyResult<Self> {
+    #[pyo3(signature = (schema_xml, *, lenient=false, enforce_qname_length_facets=true))]
+    fn new(
+        py: Python<'_>,
+        schema_xml: &str,
+        lenient: bool,
+        enforce_qname_length_facets: bool,
+    ) -> PyResult<Self> {
         // Schema parse + compile are pure Rust; run them with the GIL
         // released (owned copy of the input crosses into the closure).
         let xml = schema_xml.to_string();
+        let options = UXsdOptions {
+            lenient,
+            enforce_qname_length_facets,
+        };
         let built = py.detach(|| {
             let schema_doc = uppsala::parse(&xml)?.into_static();
-            UXsdValidator::from_schema(&schema_doc)
+            UXsdValidator::from_schema_with_options(&schema_doc, None, options)
         });
         Ok(XsdValidator {
             inner: built.map_err(xml_error_to_pyerr)?,
@@ -6001,12 +6408,23 @@ impl XsdValidator {
     /// Create a validator from an XSD schema string, resolving external
     /// includes/imports relative to the given base path.
     #[staticmethod]
-    fn from_file(py: Python<'_>, schema_xml: &str, base_path: &str) -> PyResult<XsdValidator> {
+    #[pyo3(signature = (schema_xml, base_path, *, lenient=false, enforce_qname_length_facets=true))]
+    fn from_file(
+        py: Python<'_>,
+        schema_xml: &str,
+        base_path: &str,
+        lenient: bool,
+        enforce_qname_length_facets: bool,
+    ) -> PyResult<XsdValidator> {
         let xml = schema_xml.to_string();
         let base = std::path::PathBuf::from(base_path);
+        let options = UXsdOptions {
+            lenient,
+            enforce_qname_length_facets,
+        };
         let built = py.detach(|| {
             let schema_doc = uppsala::parse(&xml)?.into_static();
-            UXsdValidator::from_schema_with_base_path(&schema_doc, Some(base.as_path()))
+            UXsdValidator::from_schema_with_options(&schema_doc, Some(base.as_path()), options)
         });
         Ok(XsdValidator {
             inner: built.map_err(xml_error_to_pyerr)?,
@@ -7104,6 +7522,49 @@ fn etree_create_element(
     DocHolderBase::proxy_for_id(holder.bind(py), root_id)
 }
 
+/// Create a compact-backed standalone `_Element` with explicit namespace
+/// declarations (used by `etree.Element(tag, attrib=..., nsmap=..., **extra)`
+/// so aggregate containers like SAML `<EntitiesDescriptor>` stay compact!).
+#[pyfunction]
+#[pyo3(signature = (local, ns=None, prefix=None, ns_decls=vec![], ns_counter=0))]
+fn etree_create_element_with_nsmap(
+    py: Python<'_>,
+    local: &str,
+    ns: Option<&str>,
+    prefix: Option<&str>,
+    ns_decls: Vec<(String, String)>,
+    ns_counter: usize,
+) -> PyResult<Py<PyAny>> {
+    validate_ncname(local, "tag")?;
+    let prefix = validate_qname_parts(ns, prefix)?;
+    for (p, u) in &ns_decls {
+        let pfx_opt = if p.is_empty() { None } else { Some(p.as_str()) };
+        if let Some(pfx) = pfx_opt {
+            validate_ncname(pfx, "namespace prefix")?;
+        }
+        validate_ns_declaration(pfx_opt, u.as_str())?;
+    }
+    let decl_refs: Vec<(&str, &str)> = ns_decls
+        .iter()
+        .map(|(p, u)| (p.as_str(), u.as_str()))
+        .collect();
+    let udoc = UDocument::create_compact_root_element(local, ns, prefix, &decl_refs);
+    let root_id = udoc.document_element().map(|id| id.index()).unwrap_or(1);
+    let shared: SharedDoc = Arc::new(DocLock::new(OwnedDoc::from_owned(udoc)));
+    let doc_py = Py::new(
+        py,
+        Document {
+            inner: Arc::clone(&shared),
+        },
+    )?;
+    let holder_val = DocHolderBase::from_parts(py, doc_py, shared);
+    unsafe {
+        (*holder_val.state.get()).ns_counter = ns_counter;
+    }
+    let holder = Py::new(py, holder_val)?;
+    DocHolderBase::proxy_for_id(holder.bind(py), root_id)
+}
+
 /// Fast native `etree.tostring` path: serializes directly from `_Element` into
 /// the thread-local byte scratch buffer (GIL-free, single-pass compact byte
 /// serializer + inline ASCII charrefs + O(1) bare-name check).
@@ -7168,6 +7629,75 @@ fn etree_tostring(
         obj
     });
     Ok(Some(out))
+}
+
+/// Fast native streaming file writer for `_Element`: writes an optional header
+/// (XML declaration / DOCTYPE) followed by wave-parallel compact serialization
+/// directly into a buffered file, avoiding 100+ MiB `PyBytes` + Python concat
+/// copies. Returns `Ok(false)` only when the rare default-namespace
+/// qualification fallback is required (without creating `path`).
+#[pyfunction]
+#[pyo3(signature = (el, path, header=None, pretty_print=false, ascii=true))]
+fn etree_write_file(
+    py: Python<'_>,
+    el: &ElementBase,
+    path: std::path::PathBuf,
+    header: Option<Vec<u8>>,
+    pretty_print: bool,
+    ascii: bool,
+) -> PyResult<bool> {
+    use std::io::Write;
+
+    enum WriteFileErr {
+        Lock(&'static str),
+        Io(String),
+    }
+
+    let shared = el.shared_doc();
+    let id = NodeId::new(el.node_id.get());
+    let opts = make_write_options(if pretty_print { Some("  ") } else { None }, false, false);
+    let detached = DocLock::enter_detached(&shared, py)?;
+    let written = py
+        .detach(move || -> Result<bool, WriteFileErr> {
+            let guard = detached.try_read().map_err(WriteFileErr::Lock)?;
+            let doc = guard.doc();
+            if doc.can_have_bare_name_under_default_ns() {
+                return Ok(false);
+            }
+            let file = std::fs::File::create(&path).map_err(|e| {
+                WriteFileErr::Io(format!("Failed to create '{}': {}", path.display(), e))
+            })?;
+            let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+            if let Some(ref hdr) = header {
+                writer.write_all(hdr).map_err(|e| {
+                    WriteFileErr::Io(format!("Failed writing '{}': {}", path.display(), e))
+                })?;
+            }
+            if pretty_print {
+                let mut buf = Vec::new();
+                doc.write_node_standalone_bytes(id, &opts, ascii, &mut buf);
+                if !buf.ends_with(b"\n") {
+                    buf.push(b'\n');
+                }
+                writer.write_all(&buf).map_err(|e| {
+                    WriteFileErr::Io(format!("Failed writing '{}': {}", path.display(), e))
+                })?;
+            } else {
+                doc.write_node_standalone_to_writer(id, &opts, ascii, &mut writer)
+                    .map_err(|e| {
+                        WriteFileErr::Io(format!("Failed writing '{}': {}", path.display(), e))
+                    })?;
+            }
+            writer.flush().map_err(|e| {
+                WriteFileErr::Io(format!("Failed flushing '{}': {}", path.display(), e))
+            })?;
+            Ok(true)
+        })
+        .map_err(|err| match err {
+            WriteFileErr::Lock(msg) => lock_err_to_pyerr(msg),
+            WriteFileErr::Io(msg) => pyo3::exceptions::PyOSError::new_err(msg),
+        })?;
+    Ok(written)
 }
 
 // ---------------------------------------------------------------------------
@@ -7858,7 +8388,9 @@ fn _pyuppsala(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(etree_fromstring, m)?)?;
     m.add_function(wrap_pyfunction!(etree_fromstring_many, m)?)?;
     m.add_function(wrap_pyfunction!(etree_create_element, m)?)?;
+    m.add_function(wrap_pyfunction!(etree_create_element_with_nsmap, m)?)?;
     m.add_function(wrap_pyfunction!(etree_tostring, m)?)?;
+    m.add_function(wrap_pyfunction!(etree_write_file, m)?)?;
     m.add_function(wrap_pyfunction!(iterparse_text, m)?)?;
     m.add_function(wrap_pyfunction!(iterparse_bytes, m)?)?;
     #[cfg(feature = "net")]

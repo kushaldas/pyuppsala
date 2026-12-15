@@ -2700,3 +2700,196 @@ def test_gc_reentrant_mutation_during_gil_read_rejected():
     el.clear()
     assert el.items() == []
     assert len(el) == 0
+
+
+# ---------------------------------------------------------------------------
+# Compact construction, streaming write_file, bulk copy/clone, and scan helpers
+# ---------------------------------------------------------------------------
+
+
+def test_element_with_nsmap_and_attrib_validation():
+    root = P.Element(
+        "{urn:md}EntitiesDescriptor",
+        {"Name": "test"},
+        nsmap={"md": "urn:md", "ds": "urn:ds"},
+        ID="root1",
+    )
+    assert root.tag == "{urn:md}EntitiesDescriptor"
+    assert root.nsmap == {"md": "urn:md", "ds": "urn:ds"}
+    assert root.get("Name") == "test"
+    assert root.get("ID") == "root1"
+    out = P.tostring(root, encoding="unicode")
+    assert 'xmlns:md="urn:md"' in out
+    assert 'xmlns:ds="urn:ds"' in out
+    assert 'Name="test"' in out
+    assert 'ID="root1"' in out
+
+    # Reserved prefix / namespace declarations must still be rejected on the compact fast path.
+    with pytest.raises(ValueError):
+        P.Element("root", nsmap={"xmlns": "urn:bad"})
+    with pytest.raises(ValueError):
+        P.Element("root", nsmap={"xml": "urn:not-xml"})
+    with pytest.raises(ValueError):
+        P.Element("root", nsmap={"p": "http://www.w3.org/XML/1998/namespace"})
+    with pytest.raises(ValueError):
+        P.Element("root", nsmap={"p": "http://www.w3.org/2000/xmlns/"})
+
+
+def test_write_file_matches_tostring(tmp_path):
+    root = P.fromstring(
+        '<root xmlns:ns="urn:test"><ns:item id="1">caf\u00e9</ns:item><empty/></root>'
+    )
+    tree = P.ElementTree(root)
+
+    # Compact UTF-8 and ASCII (default) paths
+    p_ascii = tmp_path / "ascii.xml"
+    P.write_file(root, p_ascii)
+    assert p_ascii.read_bytes() == P.tostring(root)
+
+    p_utf8 = tmp_path / "utf8.xml"
+    P.write_file(root, str(p_utf8), encoding="utf-8", xml_declaration=True)
+    assert p_utf8.read_bytes() == P.tostring(root, encoding="utf-8", xml_declaration=True)
+
+    # Bytes path and pretty_print + doctype
+    p_pretty = tmp_path / "pretty.xml"
+    P.write_file(
+        tree,
+        os.fsencode(p_pretty),
+        encoding="utf-8",
+        xml_declaration=True,
+        pretty_print=True,
+        doctype="<!DOCTYPE root>",
+    )
+    assert p_pretty.read_bytes() == P.tostring(
+        tree,
+        encoding="utf-8",
+        xml_declaration=True,
+        pretty_print=True,
+        doctype="<!DOCTYPE root>",
+    )
+
+    # Non-UTF8 / unicode fallback paths
+    p_latin1 = tmp_path / "latin1.xml"
+    P.write_file(root, p_latin1, encoding="iso-8859-1")
+    assert p_latin1.read_bytes() == P.tostring(root, encoding="iso-8859-1")
+
+    p_uni = tmp_path / "unicode.xml"
+    P.write_file(root, p_uni, encoding="unicode")
+    assert p_uni.read_text(encoding="utf-8") == P.tostring(root, encoding="unicode")
+
+    # Bare child under default namespace falls back without corrupting output
+    ns_root = P.Element("{urn:def}root", nsmap={None: "urn:def"})
+    ns_root.append(P.Element("bare"))
+    p_def = tmp_path / "default_ns.xml"
+    P.write_file(ns_root, p_def, encoding="utf-8")
+    assert p_def.read_bytes() == P.tostring(ns_root, encoding="utf-8")
+
+    # Missing parent directory raises OSError
+    with pytest.raises(OSError):
+        P.write_file(root, tmp_path / "missing_dir" / "out.xml")
+
+
+def test_extend_copies_cross_doc_and_same_doc():
+    dst = P.Element("{urn:md}EntitiesDescriptor", nsmap={"md": "urn:md"})
+    src1 = P.fromstring(
+        '<md:EntitiesDescriptor xmlns:md="urn:md" xmlns:ext="urn:ext">'
+        '<md:EntityDescriptor entityID="https://a.example"><ext:Info>A</ext:Info></md:EntityDescriptor>'
+        '<md:EntityDescriptor entityID="https://b.example"><ext:Info>B</ext:Info></md:EntityDescriptor>'
+        "</md:EntitiesDescriptor>"
+    )
+    src2 = P.fromstring(
+        '<md:EntityDescriptor xmlns:md="urn:md" entityID="https://c.example"/>'
+    )
+
+    dst.extend_copies([src1[0], src1[1], src2])
+    assert len(dst) == 3
+    assert [e.get("entityID") for e in dst] == [
+        "https://a.example",
+        "https://b.example",
+        "https://c.example",
+    ]
+    # Sources remain attached and untouched.
+    assert len(src1) == 2
+    assert src1[0].getparent() is src1
+    assert src2.get("entityID") == "https://c.example"
+    # Inherited namespace urn:ext was preserved on imported elements.
+    out = P.tostring(dst, encoding="unicode")
+    assert "urn:ext" in out
+    assert "<ext:Info>A</ext:Info>" in out
+
+    # Same-document copy including Comment/PI does not panic or detach source.
+    c = P.Comment("note")
+    dst.append(c)
+    dst.extend_copies([dst[0], c])
+    assert len(dst) == 6
+    assert dst[4].get("entityID") == "https://a.example"
+    assert dst[5].text == "note"
+
+    # Empty iterable is a no-op; non-Element raises TypeError.
+    dst.extend_copies([])
+    assert len(dst) == 6
+    with pytest.raises(TypeError):
+        dst.extend_copies(["not-an-element"])
+
+
+def test_clone_matching_elements_serial_and_parallel():
+    items = "".join(
+        f'<md:EntityDescriptor entityID="https://e{i}.example">'
+        f"<ext:Tag>{i}</ext:Tag></md:EntityDescriptor>"
+        for i in range(40)
+    )
+    root = P.fromstring(
+        f'<md:EntitiesDescriptor xmlns:md="urn:md" xmlns:ext="urn:ext">'
+        f"{items}</md:EntitiesDescriptor>"
+    )
+    cloned = root.clone_matching_elements("{urn:md}EntityDescriptor")
+    assert len(cloned) == 40
+    assert [e.get("entityID") for e in cloned] == [f"https://e{i}.example" for i in range(40)]
+    # Each clone is an independent document retaining inherited namespaces.
+    assert cloned[0].getparent() is None
+    assert "urn:ext" in P.tostring(cloned[0], encoding="unicode")
+    cloned[0].set("entityID", "changed")
+    assert root[0].get("entityID") == "https://e0.example"
+
+    # Empty match returns empty list.
+    assert root.clone_matching_elements("{urn:md}Missing") == []
+
+
+def test_fast_has_any_match_and_all_namespace_uris():
+    root = P.fromstring(
+        '<md:EntitiesDescriptor xmlns:md="urn:md" xmlns:outer="urn:outer">'
+        '<md:EntityDescriptor xmlns:inner="urn:inner" entityID="e1">'
+        "<md:Label>   </md:Label>"
+        "<md:Filled>ok</md:Filled>"
+        "</md:EntityDescriptor>"
+        "</md:EntitiesDescriptor>"
+    )
+    entity = root[0]
+    assert root.fast_has_any_match(["{urn:md}Filled"], [], [], False) is True
+    assert root.fast_has_any_match(["{urn:md}Missing"], [], [], False) is False
+    assert root.fast_has_any_match([], ["entityID"], [], False) is True
+    assert root.fast_has_any_match([], ["missingAttr"], [], False) is False
+    assert root.fast_has_any_match([], [], ["{urn:md}Label"], False) is True
+    assert root.fast_has_any_match([], [], ["{urn:md}Filled"], False) is False
+    assert root.fast_has_any_match([], [], [], True) is False
+
+    pi_root = P.fromstring("<root><?target data?><child/></root>")
+    assert pi_root.fast_has_any_match([], [], [], True) is True
+
+    # all_namespace_uris includes ancestor in-scope bindings + descendant decls.
+    assert set(root.all_namespace_uris()) == {"urn:md", "urn:outer", "urn:inner"}
+    assert set(entity.all_namespace_uris()) == {"urn:md", "urn:outer", "urn:inner"}
+
+
+def test_xmlschema_lenient_applies_to_schema_defaults():
+    schema_xml = (
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        '<xs:element name="url" type="xs:anyURI" default="https://example.org/with space"/>'
+        "</xs:schema>"
+    )
+    schema_root = P.fromstring(schema_xml)
+    with pytest.raises(P.XMLSchemaParseError):
+        P.XMLSchema(schema_root)
+    lenient_schema = P.XMLSchema(schema_root, lenient=True)
+    assert lenient_schema.validate(P.fromstring("<url/>")) is True
+    assert lenient_schema.validate(P.fromstring("<url>https://example.org/a b</url>")) is True

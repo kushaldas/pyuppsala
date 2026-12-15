@@ -16,7 +16,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = { version = "0.29.0", features = ["extension-module", "abi3-py310"] }
-uppsala = "0.12.2"
+uppsala = "0.12.3"
 self_cell = "1.2"
 # HTTP client for the native fetch_many / fetch_and_parse_many APIs. Optional
 # behind the default-on `net` feature so distro packagers can build a
@@ -30,7 +30,12 @@ net = ["dep:ureq"]
 # The cdylib is the final artifact, so a max-optimization release profile pays off
 # here: fat LTO lets uppsala's SIMD/lookup-table scanning hot loops inline across
 # the crate boundary into pyuppsala's call sites, and a single codegen unit gives
-# the optimizer the whole picture.
+# the optimizer the whole picture. panic="abort" is intentionally NOT set: PyO3
+# extension modules must unwind across the FFI boundary for panic safety.
+# Portable x86_64 codegen is kept for PyPI wheels because both uppsala and
+# pyuppsala dispatch AVX2 hot loops at runtime via is_x86_feature_detected!.
 [profile.release]
+opt-level = 3
 lto = "fat"
 codegen-units = 1
+strip = true

@@ -405,7 +405,8 @@ Supported features
   :func:`ProcessingInstruction` / ``PI``, :class:`QName`, :func:`ElementTree`.
 - **I/O**: :func:`fromstring` / ``XML``, :func:`fromstring_many`,
   :func:`fromstringlist`, :func:`parse`, :func:`iterparse`, :func:`tostring`
-  (``method="xml"`` only), :func:`tounicode`, :func:`dump`, :func:`indent`.
+  (``method="xml"`` only), :func:`tounicode`, :func:`write_file`, :func:`dump`,
+  :func:`indent`.
   As in lxml, :func:`fromstring` takes in-memory XML while :func:`parse` takes
   a filename/path or a file-like object (wrap in-memory data in ``io.BytesIO``
   to use it). Byte input is decoded by Uppsala (UTF-8 and UTF-16, with or
@@ -567,6 +568,7 @@ API reference
 .. autofunction:: iterparse
 .. autofunction:: tostring
 .. autofunction:: tounicode
+.. autofunction:: write_file
 .. autofunction:: dump
 .. autofunction:: indent
 .. autofunction:: Element
@@ -591,7 +593,7 @@ API reference
 Current pyFF stylesheet compatibility
 -------------------------------------
 
-The Uppsala 0.12.2 dependency from crates.io supports external XSLT parameters
+The Uppsala 0.12.3 dependency from crates.io supports external XSLT parameters
 and the implicit ``xml`` namespace binding required by ``tidy.xsl`` and
 ``eidas-cleanup.xsl``. Copied attributes retain their namespace declarations
 when source ancestors are omitted, so the serialized result can be reparsed
