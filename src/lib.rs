@@ -2697,28 +2697,39 @@ impl ElementBase {
     /// detaching the source elements and without allocating intermediate
     /// per-element documents (replaces `t.extend(copy.deepcopy(e) for e in xs)`).
     fn extend_copies(&self, py: Python<'_>, elements: Bound<'_, PyAny>) -> PyResult<()> {
+        // Materialize and retain all source proxies before snapshotting holders
+        // and NodeIds: a generator argument may mutate/move `self` or earlier
+        // yielded elements during iteration.
+        let mut src_els: Vec<Py<ElementBase>> = Vec::new();
+        for item in elements.try_iter()? {
+            let obj = item?;
+            let src_el = match obj.cast_into::<ElementBase>() {
+                Ok(el) => el,
+                Err(err) => {
+                    let tname = err.into_inner().get_type().name()?;
+                    return Err(PyTypeError::new_err(format!(
+                        "Argument must be an Element, got {}",
+                        tname
+                    )));
+                }
+            };
+            src_els.push(src_el.unbind());
+        }
+        if src_els.is_empty() {
+            return Ok(());
+        }
+
+        // Snapshot destination and every source after Python iteration completes.
         let dst_holder = self.holder_py().clone_ref(py);
         let dst_id = NodeId::new(self.node_id.get());
         let dst_shared = Arc::clone(&dst_holder.get().shared);
 
-        let mut items: Vec<(Arc<DocLock<OwnedDoc>>, NodeId)> = Vec::new();
-        for item in elements.try_iter()? {
-            let obj = item?;
-            let Ok(src_el) = obj.cast::<ElementBase>() else {
-                let tname = obj.get_type().name()?;
-                return Err(PyTypeError::new_err(format!(
-                    "Argument must be an Element, got {}",
-                    tname
-                )));
-            };
+        let mut items: Vec<(Arc<DocLock<OwnedDoc>>, NodeId)> = Vec::with_capacity(src_els.len());
+        for src_el in &src_els {
             let src_ref = src_el.get();
-            let src_holder = src_ref.holder_py().clone_ref(py);
+            let src_holder = src_ref.holder_py();
             let src_id = NodeId::new(src_ref.node_id.get());
-            let src_shared = Arc::clone(&src_holder.get().shared);
-            items.push((src_shared, src_id));
-        }
-        if items.is_empty() {
-            return Ok(());
+            items.push((Arc::clone(&src_holder.get().shared), src_id));
         }
 
         let any_same = items.iter().any(|(s, _)| Arc::ptr_eq(s, &dst_shared));
@@ -2726,19 +2737,42 @@ impl ElementBase {
             for (src_shared, src_id) in items {
                 if Arc::ptr_eq(&src_shared, &dst_shared) {
                     let mut tmp = UDocument::new();
-                    let tmp_root = {
+                    let (tmp_root, tmp_tails) = {
                         let g = dst_shared.read_gil(py)?;
                         let sdoc = g.doc();
                         let rid = tmp
                             .import_subtree_with_ns(sdoc, src_id, true, None)
                             .ok_or_else(|| PyValueError::new_err("cannot copy this node"))?;
                         tmp.append_child(tmp.root(), rid);
-                        rid
+                        let mut tails: Vec<NodeId> = Vec::new();
+                        let mut sib = sdoc.next_sibling(src_id);
+                        while let Some(sid) = sib {
+                            if matches!(
+                                sdoc.node_kind_tag_of(sid),
+                                Some(NodeKindTag::Text | NodeKindTag::CData)
+                            ) {
+                                if let Some(tid) =
+                                    tmp.import_subtree_with_ns(sdoc, sid, false, None)
+                                {
+                                    tmp.append_child(tmp.root(), tid);
+                                    tails.push(tid);
+                                }
+                                sib = sdoc.next_sibling(sid);
+                            } else {
+                                break;
+                            }
+                        }
+                        (rid, tails)
                     };
                     let mut dst_guard = dst_shared.write_gil(py)?;
                     dst_guard
                         .with_doc_mut(|_input, ddoc| {
-                            ddoc.import_subtree_with_ns(&tmp, tmp_root, true, Some(dst_id))
+                            let new_id =
+                                ddoc.import_subtree_with_ns(&tmp, tmp_root, true, Some(dst_id))?;
+                            for tid in tmp_tails {
+                                ddoc.import_subtree_with_ns(&tmp, tid, false, Some(dst_id))?;
+                            }
+                            Some(new_id)
                         })
                         .ok_or_else(|| PyValueError::new_err("cannot copy this node"))?;
                 } else {
@@ -2747,7 +2781,21 @@ impl ElementBase {
                     let sdoc = src_guard.doc();
                     dst_guard
                         .with_doc_mut(|_input, ddoc| {
-                            ddoc.import_subtree_with_ns(sdoc, src_id, true, Some(dst_id))
+                            let new_id =
+                                ddoc.import_subtree_with_ns(sdoc, src_id, true, Some(dst_id))?;
+                            let mut sib = sdoc.next_sibling(src_id);
+                            while let Some(sid) = sib {
+                                if matches!(
+                                    sdoc.node_kind_tag_of(sid),
+                                    Some(NodeKindTag::Text | NodeKindTag::CData)
+                                ) {
+                                    ddoc.import_subtree_with_ns(sdoc, sid, false, Some(dst_id))?;
+                                    sib = sdoc.next_sibling(sid);
+                                } else {
+                                    break;
+                                }
+                            }
+                            Some(new_id)
                         })
                         .ok_or_else(|| PyValueError::new_err("cannot copy this node"))?;
                 }
@@ -2755,11 +2803,46 @@ impl ElementBase {
             return Ok(());
         }
 
+        // Deduplicate source documents by lock address and partition them around
+        // `dst_addr` so every lock is acquired once in canonical ascending
+        // address order before any mutation of `dst`.
+        let dst_addr = Arc::as_ptr(&dst_shared) as usize;
+        let mut src_index_by_addr: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
+        let mut unique_srcs: Vec<(usize, Arc<DocLock<OwnedDoc>>)> = Vec::new();
+        let mut raw_items: Vec<(usize, NodeId)> = Vec::with_capacity(items.len());
+        for (src_shared, src_id) in items {
+            let addr = Arc::as_ptr(&src_shared) as usize;
+            let idx = *src_index_by_addr.entry(addr).or_insert_with(|| {
+                let next = unique_srcs.len();
+                unique_srcs.push((addr, src_shared));
+                next
+            });
+            raw_items.push((idx, src_id));
+        }
+
+        // Sort unique sources in canonical ascending lock-address order, split
+        // into those below `dst_addr` and those above `dst_addr`.
+        let mut order: Vec<usize> = (0..unique_srcs.len()).collect();
+        order.sort_unstable_by_key(|&i| unique_srcs[i].0);
+        let mut remap = vec![0usize; unique_srcs.len()];
+        let mut before_detached: Vec<DetachedDoc<OwnedDoc>> = Vec::new();
+        let mut after_detached: Vec<DetachedDoc<OwnedDoc>> = Vec::new();
+        for (sorted_pos, &orig_idx) in order.iter().enumerate() {
+            remap[orig_idx] = sorted_pos;
+            let (addr, ref arc) = unique_srcs[orig_idx];
+            let tok = DocLock::enter_detached(arc, py)?;
+            if addr < dst_addr {
+                before_detached.push(tok);
+            } else {
+                after_detached.push(tok);
+            }
+        }
         let dst_detached = DocLock::enter_detached(&dst_shared, py)?;
-        let src_detached: Vec<(DetachedDoc<OwnedDoc>, NodeId)> = items
+        let indexed_items: Vec<(usize, NodeId)> = raw_items
             .into_iter()
-            .map(|(s, id)| Ok((DocLock::enter_detached(&s, py)?, id)))
-            .collect::<PyResult<_>>()?;
+            .map(|(orig_idx, src_id)| (remap[orig_idx], src_id))
+            .collect();
 
         enum ExtendCopyErr {
             Lock(&'static str),
@@ -2767,42 +2850,104 @@ impl ElementBase {
         }
 
         py.detach(move || -> Result<(), ExtendCopyErr> {
+            let before_len = before_detached.len();
+            let mut before_guards = Vec::with_capacity(before_len);
+            for tok in &before_detached {
+                before_guards.push(tok.try_read().map_err(ExtendCopyErr::Lock)?);
+            }
             let mut dst_guard = dst_detached.try_write().map_err(ExtendCopyErr::Lock)?;
-            dst_guard.with_doc_mut(|_input, ddoc| -> Result<(), ExtendCopyErr> {
+            let mut after_guards = Vec::with_capacity(after_detached.len());
+            for tok in &after_detached {
+                after_guards.push(tok.try_read().map_err(ExtendCopyErr::Lock)?);
+            }
+
+            let src_doc = |sorted_idx: usize| -> &UDocument<'_> {
+                if sorted_idx < before_len {
+                    before_guards[sorted_idx].doc()
+                } else {
+                    after_guards[sorted_idx - before_len].doc()
+                }
+            };
+
+            let res = dst_guard.with_doc_mut(|_input, ddoc| -> Result<(), ExtendCopyErr> {
                 // Pre-reserve destination compact arena across all sources once
                 // so large aggregates (e.g. 10k+ SAML entities) avoid repeated
                 // 100 MB vector reallocations.
                 let (mut nodes, mut attrs, mut ns_decls, mut ns_ranges, mut owned_bytes) =
                     (0usize, 0usize, 0usize, 0usize, 0usize);
-                for (src_lock, src_id) in &src_detached {
-                    let src_guard = src_lock.try_read().map_err(ExtendCopyErr::Lock)?;
-                    if let Some((n, a, nd, nr, ob)) =
-                        src_guard.doc().compact_import_size_hint(*src_id)
-                    {
+                for &(src_idx, src_id) in &indexed_items {
+                    let sdoc = src_doc(src_idx);
+                    if let Some((n, a, nd, nr, ob)) = sdoc.compact_import_size_hint(src_id) {
                         nodes = nodes.saturating_add(n);
                         attrs = attrs.saturating_add(a);
                         ns_decls = ns_decls.saturating_add(nd);
                         ns_ranges = ns_ranges.saturating_add(nr);
                         owned_bytes = owned_bytes.saturating_add(ob);
                     }
+                    let mut sib = sdoc.next_sibling(src_id);
+                    while let Some(sid) = sib {
+                        if matches!(
+                            sdoc.node_kind_tag_of(sid),
+                            Some(NodeKindTag::Text | NodeKindTag::CData)
+                        ) {
+                            if let Some((n, a, nd, nr, ob)) = sdoc.compact_import_size_hint(sid) {
+                                nodes = nodes.saturating_add(n);
+                                attrs = attrs.saturating_add(a);
+                                ns_decls = ns_decls.saturating_add(nd);
+                                ns_ranges = ns_ranges.saturating_add(nr);
+                                owned_bytes = owned_bytes.saturating_add(ob);
+                            }
+                            sib = sdoc.next_sibling(sid);
+                        } else {
+                            break;
+                        }
+                    }
                 }
                 ddoc.reserve_for_compact_imports(nodes, attrs, ns_decls, ns_ranges, owned_bytes);
 
                 let mut cache = uppsala::CompactImportCache::new();
-                for (src_lock, src_id) in &src_detached {
-                    let src_guard = src_lock.try_read().map_err(ExtendCopyErr::Lock)?;
-                    let sdoc = src_guard.doc();
+                for &(src_idx, src_id) in &indexed_items {
+                    let sdoc = src_doc(src_idx);
                     ddoc.import_subtree_with_ns_cached(
                         sdoc,
-                        *src_id,
+                        src_id,
                         true,
                         Some(dst_id),
                         &mut cache,
                     )
                     .ok_or(ExtendCopyErr::InvalidNode)?;
+                    let mut sib = sdoc.next_sibling(src_id);
+                    while let Some(sid) = sib {
+                        if matches!(
+                            sdoc.node_kind_tag_of(sid),
+                            Some(NodeKindTag::Text | NodeKindTag::CData)
+                        ) {
+                            ddoc.import_subtree_with_ns_cached(
+                                sdoc,
+                                sid,
+                                false,
+                                Some(dst_id),
+                                &mut cache,
+                            )
+                            .ok_or(ExtendCopyErr::InvalidNode)?;
+                            sib = sdoc.next_sibling(sid);
+                        } else {
+                            break;
+                        }
+                    }
                 }
                 Ok(())
-            })
+            });
+
+            // Drop guards in LIFO order so HELD_ATOMIC_LOCKS pops in O(1).
+            while let Some(g) = after_guards.pop() {
+                drop(g);
+            }
+            drop(dst_guard);
+            while let Some(g) = before_guards.pop() {
+                drop(g);
+            }
+            res
         })
         .map_err(|err| match err {
             ExtendCopyErr::Lock(msg) => lock_err_to_pyerr(msg),
@@ -7674,14 +7819,45 @@ fn etree_write_file(
                 })?;
             }
             if pretty_print {
-                let mut buf = Vec::new();
-                doc.write_node_standalone_bytes(id, &opts, ascii, &mut buf);
-                if !buf.ends_with(b"\n") {
-                    buf.push(b'\n');
+                struct LastByteWriter<W> {
+                    inner: W,
+                    last_byte: Option<u8>,
                 }
-                writer.write_all(&buf).map_err(|e| {
-                    WriteFileErr::Io(format!("Failed writing '{}': {}", path.display(), e))
-                })?;
+                impl<W: Write> Write for LastByteWriter<W> {
+                    #[inline]
+                    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                        let n = self.inner.write(buf)?;
+                        if n > 0 {
+                            self.last_byte = Some(buf[n - 1]);
+                        }
+                        Ok(n)
+                    }
+                    #[inline]
+                    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+                        self.inner.write_all(buf)?;
+                        if let Some(&b) = buf.last() {
+                            self.last_byte = Some(b);
+                        }
+                        Ok(())
+                    }
+                    #[inline]
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        self.inner.flush()
+                    }
+                }
+                let mut tracking = LastByteWriter {
+                    inner: &mut writer,
+                    last_byte: None,
+                };
+                doc.write_node_standalone_to_writer(id, &opts, ascii, &mut tracking)
+                    .map_err(|e| {
+                        WriteFileErr::Io(format!("Failed writing '{}': {}", path.display(), e))
+                    })?;
+                if tracking.last_byte != Some(b'\n') {
+                    tracking.write_all(b"\n").map_err(|e| {
+                        WriteFileErr::Io(format!("Failed writing '{}': {}", path.display(), e))
+                    })?;
+                }
             } else {
                 doc.write_node_standalone_to_writer(id, &opts, ascii, &mut writer)
                     .map_err(|e| {

@@ -2893,3 +2893,177 @@ def test_xmlschema_lenient_applies_to_schema_defaults():
     lenient_schema = P.XMLSchema(schema_root, lenient=True)
     assert lenient_schema.validate(P.fromstring("<url/>")) is True
     assert lenient_schema.validate(P.fromstring("<url>https://example.org/a b</url>")) is True
+
+
+def test_extend_copies_preserves_tails_cross_doc_and_same_doc():
+    # Cross-document: plain text tail and CDATA+text tail.
+    src = P.fromstring("<r><a/>tail-a<b/>tail-b</r>")
+    dst = P.Element("out")
+    dst.extend_copies([src[0], src[1]])
+    assert P.tostring(dst, encoding="unicode") == "<out><a/>tail-a<b/>tail-b</out>"
+    assert dst[0].tail == "tail-a"
+    assert dst[1].tail == "tail-b"
+    # Source tails must remain intact.
+    assert P.tostring(src, encoding="unicode") == "<r><a/>tail-a<b/>tail-b</r>"
+
+    cdata_parser = P.XMLParser(strip_cdata=False)
+    src_cd = P.fromstring("<r><a/><![CDATA[cd]]>after<b/></r>", parser=cdata_parser)
+    dst_cd = P.Element("out")
+    dst_cd.extend_copies([src_cd[0]])
+    assert dst_cd[0].tail == "cdafter"
+    assert src_cd[0].tail == "cdafter"
+
+    # Same-document + mixed batch also preserves tails without detaching source.
+    same = P.fromstring("<r><a/>t1<b/>t2</r>")
+    extra = P.fromstring("<x><c/>t3</x>")
+    same.extend_copies([same[0], extra[0]])
+    assert P.tostring(same, encoding="unicode") == "<r><a/>t1<b/>t2<a/>t1<c/>t3</r>"
+    assert extra[0].tail == "t3"
+
+
+def test_extend_copies_snapshots_after_generator_iteration():
+    outer = P.Element("outer")
+    dst = P.Element("dst")
+    src1_root = P.fromstring('<r xmlns:ns="urn:s1"><ns:a/>tail1</r>')
+    src1 = src1_root[0]
+    src2_root = P.fromstring("<r><b/>tail2</r>")
+    src2 = src2_root[0]
+    other = P.Element("other")
+
+    def mutating_gen():
+        yield src1
+        # Move destination into a new document and move previously yielded src1.
+        outer.append(dst)
+        other.append(src1)
+        yield src2
+
+    dst.extend_copies(mutating_gen())
+    assert outer[0] is dst
+    assert len(dst) == 2
+    assert dst[0].tag == "{urn:s1}a"
+    assert dst[0].tail == "tail1"
+    assert dst[1].tag == "b"
+    assert dst[1].tail == "tail2"
+    assert len(other) == 1
+    assert other[0] is src1
+
+
+def test_extend_copies_canonical_lock_order_under_contention():
+    import threading
+    import time
+
+    def wait_for_contention(doc, min_detached):
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            writer_waiting, detached = doc._lock_contention_state()
+            if writer_waiting and detached >= min_detached:
+                return
+            time.sleep(0.001)
+        raise AssertionError(
+            f"timed out waiting for contention: {doc._lock_contention_state()!r}"
+        )
+
+    # Run in both directions between two distinct documents so one direction is
+    # guaranteed to have addr(src) < addr(dst).
+    doc_a = P.fromstring('<a_root><item id="1"/>t1</a_root>')
+    doc_b = P.fromstring('<b_root><item id="2"/>t2</b_root>')
+
+    for src_root, dst_root in ((doc_a, doc_b), (doc_b, doc_a)):
+        src_doc = P.native_document(src_root)
+        in_stream = threading.Event()
+        release_stream = threading.Event()
+        errors = []
+
+        def hold_reader():
+            def sink(_chunk):
+                if not in_stream.is_set():
+                    in_stream.set()
+                    release_stream.wait(timeout=5.0)
+
+            try:
+                src_doc._stream_c14n(sink)
+            except BaseException as exc:
+                errors.append(("reader", exc))
+
+        def contend_writer():
+            try:
+                src_doc.create_element("contend")
+            except BaseException as exc:
+                errors.append(("writer", exc))
+
+        def run_extend_copies():
+            try:
+                dst_root.extend_copies([src_root[0]])
+            except BaseException as exc:
+                errors.append(("extend_copies", exc))
+
+        t_reader = threading.Thread(target=hold_reader)
+        t_reader.start()
+        assert in_stream.wait(timeout=5.0)
+
+        # Queue a waiting writer so new readers on src_doc must block on the Condvar.
+        t_writer = threading.Thread(target=contend_writer)
+        t_writer.start()
+        wait_for_contention(src_doc, 2)
+
+        t_copy = threading.Thread(target=run_extend_copies)
+        t_copy.start()
+        # Wait until extend_copies has entered detached state on src_doc as well.
+        wait_for_contention(src_doc, 3)
+
+        release_stream.set()
+        for t in (t_reader, t_writer, t_copy):
+            t.join(timeout=10.0)
+            assert not t.is_alive(), "thread deadlocked in extend_copies"
+
+        assert not errors, f"unexpected contention errors: {errors!r}"
+
+    assert len(doc_b) == 2
+    assert doc_b[1].get("id") == "1"
+    assert doc_b[1].tail == "t1"
+    assert len(doc_a) == 3 or (len(doc_a) == 2 and doc_a[1].get("id") == "2")
+    assert doc_a[-1].get("id") == "2"
+    assert doc_a[-1].tail == "t2"
+
+
+def test_write_file_unicode_preserves_lf_newlines(tmp_path, monkeypatch):
+    import builtins
+
+    root = P.fromstring("<root><a>line1\nline2</a><b/></root>")
+    out_path = tmp_path / "unicode_lf.xml"
+
+    open_kwargs = []
+    real_open = builtins.open
+
+    def spy_open(file, *args, **kwargs):
+        open_kwargs.append(kwargs)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", spy_open)
+    P.write_file(root, out_path, encoding="unicode", pretty_print=True)
+    monkeypatch.undo()
+
+    assert any(kw.get("newline") == "" for kw in open_kwargs)
+    expected = P.tostring(root, encoding="unicode", pretty_print=True).encode("utf-8")
+    assert out_path.read_bytes() == expected
+    assert b"\r\n" not in out_path.read_bytes()
+
+
+def test_write_file_pretty_print_streaming_edge_cases(tmp_path):
+    # Single self-closing element (does not end with '\n' before trailing newline append)
+    empty = P.fromstring("<empty/>")
+    p_empty = tmp_path / "empty_pretty.xml"
+    P.write_file(empty, p_empty, encoding="utf-8", pretty_print=True)
+    assert p_empty.read_bytes() == P.tostring(empty, encoding="utf-8", pretty_print=True)
+    assert p_empty.read_bytes().endswith(b"\n")
+
+    # Multi-level element with non-ASCII chars in ASCII mode (charrefs) and UTF-8 mode
+    nested = P.fromstring(
+        '<root xmlns:ns="urn:t"><ns:a k="v">caf\u00e9</ns:a><ns:b><ns:c/></ns:b></root>'
+    )
+    for enc, decl in ((None, False), ("ascii", True), ("utf-8", True)):
+        out = tmp_path / f"nested_{enc}_{decl}.xml"
+        P.write_file(nested, out, encoding=enc, xml_declaration=decl, pretty_print=True)
+        assert out.read_bytes() == P.tostring(
+            nested, encoding=enc, xml_declaration=decl, pretty_print=True
+        )

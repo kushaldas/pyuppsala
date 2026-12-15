@@ -2138,7 +2138,7 @@ def write_file(
         doctype=doctype,
     )
     if isinstance(data, str):
-        with open(path, "w", encoding="utf-8") as fh:
+        with open(path, "w", encoding="utf-8", newline="") as fh:
             fh.write(data)
     else:
         with open(path, "wb") as fh:
