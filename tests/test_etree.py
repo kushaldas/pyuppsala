@@ -2970,6 +2970,10 @@ def test_extend_copies_canonical_lock_order_under_contention():
 
     for src_root, dst_root in ((doc_a, doc_b), (doc_b, doc_a)):
         src_doc = P.native_document(src_root)
+        dst_doc = P.native_document(dst_root)
+        # Capture the source child before starting contention threads so
+        # indexing does not block behind the queued writer before extend_copies.
+        src_child = src_root[0]
         in_stream = threading.Event()
         release_stream = threading.Event()
         errors = []
@@ -2993,7 +2997,7 @@ def test_extend_copies_canonical_lock_order_under_contention():
 
         def run_extend_copies():
             try:
-                dst_root.extend_copies([src_root[0]])
+                dst_root.extend_copies([src_child])
             except BaseException as exc:
                 errors.append(("extend_copies", exc))
 
@@ -3008,8 +3012,17 @@ def test_extend_copies_canonical_lock_order_under_contention():
 
         t_copy = threading.Thread(target=run_extend_copies)
         t_copy.start()
-        # Wait until extend_copies has entered detached state on src_doc as well.
+        # Wait until extend_copies has entered detached state on both src_doc and dst_doc.
         wait_for_contention(src_doc, 3)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if dst_doc._lock_contention_state()[1] >= 1:
+                break
+            time.sleep(0.001)
+        else:
+            raise AssertionError(
+                f"timed out waiting for dst_doc detached state: {dst_doc._lock_contention_state()!r}"
+            )
 
         release_stream.set()
         for t in (t_reader, t_writer, t_copy):
@@ -3021,8 +3034,8 @@ def test_extend_copies_canonical_lock_order_under_contention():
     assert len(doc_b) == 2
     assert doc_b[1].get("id") == "1"
     assert doc_b[1].tail == "t1"
-    assert len(doc_a) == 3 or (len(doc_a) == 2 and doc_a[1].get("id") == "2")
-    assert doc_a[-1].get("id") == "2"
+    assert len(doc_a) == 2
+    assert doc_a[1].get("id") == "2"
     assert doc_a[-1].tail == "t2"
 
 
