@@ -2912,3 +2912,74 @@ class TestStreamC14nLockingAndErrors:
 
         assert "<x>1</x>" in doc_b.to_xml()
         assert "<y>2</y>" in doc_a.to_xml()
+
+
+class TestUppsala0123Features:
+    def test_compact_attribute_edit_and_remove_preserves_source_positions(self):
+        doc = parse('<root a="1" b="2"><child>hi</child></root>')
+        root = doc.document_element
+        child = root.first_child
+        orig_range = child.source_range
+        assert orig_range is not None
+
+        assert root.set_attribute("a", "updated") == "1"
+        assert root.get_attribute("a") == "updated"
+        assert root.set_attribute("c", "3") is None
+        assert root.get_attribute("c") == "3"
+        assert root.remove_attribute("b") == "2"
+        assert root.get_attribute("b") is None
+        assert root.remove_attribute("missing") is None
+        assert child.source_range == orig_range
+        assert doc.to_xml() == '<root a="updated" c="3"><child>hi</child></root>'
+
+    def test_xsd_validator_options_at_construction(self, tmp_path):
+        schema_xml = (
+            '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+            '<xs:element name="url" type="xs:anyURI" default="https://example.org/a b"/>'
+            "</xs:schema>"
+        )
+        with pytest.raises(XsdValidationError):
+            XsdValidator(schema_xml)
+
+        v = XsdValidator(schema_xml, lenient=True)
+        assert v.is_valid_str("<url/>") is True
+        assert v.is_valid_str("<url>https://example.org/c d</url>") is True
+
+        schema_path = tmp_path / "lenient.xsd"
+        schema_path.write_text(schema_xml, encoding="utf-8")
+        v_file = XsdValidator.from_file(schema_xml, str(schema_path), lenient=True)
+        assert v_file.is_valid_str("<url/>") is True
+
+    def test_xsd_duplicate_import_hint_ignored(self, tmp_path):
+        # uppsala 0.12.3 ADR 0034: subsequent xs:import hints for the same
+        # namespace are ignored after the first successful import.
+        first = tmp_path / "first.xsd"
+        first.write_text(
+            '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:shared">'
+            '<xs:element name="item" type="xs:string"/>'
+            "</xs:schema>",
+            encoding="utf-8",
+        )
+        second = tmp_path / "second.xsd"
+        second.write_text(
+            '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:shared">'
+            '<xs:element name="item" type="xs:string"/>'
+            "</xs:schema>",
+            encoding="utf-8",
+        )
+        main_schema = (
+            '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" '
+            'xmlns:s="urn:shared" targetNamespace="urn:main" elementFormDefault="qualified">'
+            '<xs:import namespace="urn:shared" schemaLocation="first.xsd"/>'
+            '<xs:import namespace="urn:shared" schemaLocation="second.xsd"/>'
+            '<xs:element name="root"><xs:complexType><xs:sequence>'
+            '<xs:element ref="s:item"/>'
+            "</xs:sequence></xs:complexType></xs:element>"
+            "</xs:schema>"
+        )
+        main_path = tmp_path / "main.xsd"
+        main_path.write_text(main_schema, encoding="utf-8")
+        validator = XsdValidator.from_file(main_schema, str(main_path))
+        assert validator.is_valid_str(
+            '<root xmlns="urn:main" xmlns:s="urn:shared"><s:item>ok</s:item></root>'
+        ) is True

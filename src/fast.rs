@@ -737,10 +737,7 @@ impl<T> DocLock<T> {
     /// `RuntimeError`. Keeps `detached_active > 0` until the atomic guard
     /// drops so no concurrent GIL thread can take the fast path.
     #[inline(always)]
-    pub(crate) fn read_gil<'a>(
-        self: &'a Arc<Self>,
-        py: Python<'a>,
-    ) -> PyResult<DocReadGuard<'a, T>>
+    pub(crate) fn read_gil<'a>(self: &'a Arc<Self>, py: Python<'a>) -> PyResult<DocReadGuard<'a, T>>
     where
         T: Send + Sync,
     {
@@ -1671,8 +1668,8 @@ mod tests {
             *wa = 12;
         }
         {
-            let (ra1, ra2) =
-                unsafe { DocLock::try_lock_two_read_gil_fast_raw(&a, &a) }.expect("same-doc 2x read");
+            let (ra1, ra2) = unsafe { DocLock::try_lock_two_read_gil_fast_raw(&a, &a) }
+                .expect("same-doc 2x read");
             assert_eq!(*ra1, 12);
             assert_eq!(*ra2, 12);
             assert_eq!(

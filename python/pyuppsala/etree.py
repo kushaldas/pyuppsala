@@ -44,6 +44,7 @@ __all__ = [
     "iterparse",
     "tostring",
     "tounicode",
+    "write_file",
     "dump",
     "indent",
     "iselement",
@@ -637,6 +638,42 @@ def Element(_tag, attrib=None, nsmap=None, **extra):
     """Create a new standalone element (the root of its own tree)."""
     if attrib is None and nsmap is None and not extra and isinstance(_tag, str):
         return _u.etree_create_element(_tag, _namespace_map)
+    if isinstance(_tag, str):
+        vnsmap = _validate_nsmap(nsmap)
+        ns, local = _split_key(_tag)
+        decls = []
+        ns_counter = 0
+        if vnsmap:
+            for pfx, uri in vnsmap.items():
+                decls.append(("" if pfx is None else pfx, uri))
+        if ns:
+            # Reuse a matching declaration in nsmap (matching _build_element +
+            # _finalize_element_ns), else declare registered/generated prefix.
+            prefix = _prefix_for_ns(ns, vnsmap)
+            declared = False
+            if vnsmap:
+                for pfx, uri in vnsmap.items():
+                    if uri == ns:
+                        prefix = pfx  # None if default NS matches
+                        declared = True
+                        break
+            if not declared:
+                if prefix is None:
+                    prefix = _namespace_map.get(ns)
+                if prefix is not None and vnsmap and prefix in vnsmap:
+                    prefix = None
+                if prefix is None:
+                    used = set(vnsmap.keys()) if vnsmap else set()
+                    while f"ns{ns_counter}" in used:
+                        ns_counter += 1
+                    prefix = f"ns{ns_counter}"
+                    ns_counter += 1
+                decls.append((prefix, ns))
+        else:
+            prefix = None
+        el = _u.etree_create_element_with_nsmap(local, ns, prefix, decls, ns_counter)
+        _apply_attribs(el, attrib, extra)
+        return el
     holder = _DocHolder(_u.Document.empty())
     node = _build_element(holder, _tag, nsmap)
     holder.doc.append_child(holder.doc.root, node)
@@ -2034,6 +2071,80 @@ def tounicode(element_or_tree, **kwargs):
     return tostring(element_or_tree, **kwargs)
 
 
+def write_file(
+    element_or_tree,
+    path,
+    encoding=None,
+    xml_declaration=None,
+    pretty_print=False,
+    doctype=None,
+):
+    """Serialize ``element_or_tree`` directly to ``path`` as bytes.
+
+    Uses the native wave-parallel streaming writer for compact UTF-8/ASCII
+    documents (avoiding large intermediate ``bytes`` allocations) and falls
+    back transparently to :func:`tostring` for all other encodings or cases.
+    """
+    if isinstance(element_or_tree, _ElementTree):
+        tree = element_or_tree
+        element = tree.getroot()
+    else:
+        tree = None
+        element = element_or_tree
+    if element is None:
+        raise AssertionError("ElementTree not initialized, missing root")
+
+    doctype_str = doctype
+    if doctype_str is None and tree is not None:
+        doctype_str = tree.docinfo.doctype or None
+
+    if encoding is None:
+        enc = "ASCII"
+        enc_lower = "ascii"
+        native_ascii = True
+        can_native = True
+    else:
+        enc = str(encoding)
+        enc_lower = enc.lower()
+        native_ascii = enc_lower in ("ascii", "us-ascii")
+        can_native = native_ascii or enc_lower in ("utf-8", "utf8")
+
+    if xml_declaration is None:
+        xml_decl = encoding is not None and enc_lower not in (
+            "utf-8",
+            "us-ascii",
+            "ascii",
+        )
+    else:
+        xml_decl = bool(xml_declaration)
+
+    if can_native and isinstance(element, _Element):
+        header = bytearray()
+        if xml_decl:
+            header.extend(('<?xml version="1.0" encoding="%s"?>\n' % enc).encode("ascii"))
+        if doctype_str:
+            header.extend((doctype_str + "\n").encode(enc, "xmlcharrefreplace"))
+        hdr_arg = bytes(header) if header else None
+        if _u.etree_write_file(
+            element, os.fsdecode(os.fspath(path)), hdr_arg, pretty_print, native_ascii
+        ):
+            return
+
+    data = tostring(
+        element_or_tree,
+        encoding=encoding,
+        xml_declaration=xml_declaration,
+        pretty_print=pretty_print,
+        doctype=doctype,
+    )
+    if isinstance(data, str):
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(data)
+    else:
+        with open(path, "wb") as fh:
+            fh.write(data)
+
+
 def native_document(element_or_tree):
     """Return the native :class:`pyuppsala.Document` owning ``element_or_tree``.
 
@@ -2284,13 +2395,13 @@ class XMLSchema:
                     pass
         try:
             if base_path:
-                self._validator = _u.XsdValidator.from_file(schema_xml, base_path)
+                self._validator = _u.XsdValidator.from_file(
+                    schema_xml, base_path, lenient=lenient
+                )
             else:
-                self._validator = _u.XsdValidator(schema_xml)
+                self._validator = _u.XsdValidator(schema_xml, lenient=lenient)
         except _u.XsdValidationError as e:
             raise XMLSchemaParseError(str(e)) from e
-        if lenient:
-            self._validator.set_lenient(True)
         # Populated by validate(); mirrors lxml's ``.error_log`` (best effort).
         self.error_log = []
 

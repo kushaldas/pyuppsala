@@ -631,11 +631,23 @@ class ValidationError:
 class XsdValidator:
     """XSD 1.1 schema validator."""
 
-    def __init__(self, schema_xml: str) -> None:
+    def __init__(
+        self,
+        schema_xml: str,
+        *,
+        lenient: bool = False,
+        enforce_qname_length_facets: bool = True,
+    ) -> None:
         """Create a validator from an XSD schema string."""
         ...
     @staticmethod
-    def from_file(schema_xml: str, base_path: str) -> XsdValidator:
+    def from_file(
+        schema_xml: str,
+        base_path: str,
+        *,
+        lenient: bool = False,
+        enforce_qname_length_facets: bool = True,
+    ) -> XsdValidator:
         """Create a validator from an XSD schema string with a base path for resolving includes."""
         ...
     def set_enforce_qname_length_facets(self, enforce: bool) -> None:

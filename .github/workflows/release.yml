@@ -11,7 +11,7 @@ jobs:
 
   manylinux_x86_64:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
     - uses: actions/checkout@v7
 
@@ -81,7 +81,7 @@ jobs:
 
   macos_aarch64:
     runs-on: macos-15
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
     - uses: actions/checkout@v7
 
@@ -108,6 +108,7 @@ jobs:
         maturin build \
           --release \
           --strip \
+          --locked \
           --interpreter python3.14 \
           --target=aarch64-apple-darwin
 
@@ -129,7 +130,7 @@ jobs:
 
   windows_amd64:
     runs-on: windows-2025
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
     - uses: actions/checkout@v7
 
@@ -146,7 +147,7 @@ jobs:
     - name: Build wheel
       run: |
         python.exe -m pip install --upgrade pip "maturin>=1,<2"
-        maturin.exe build --release --strip --target=x86_64-pc-windows-msvc
+        maturin.exe build --release --strip --locked --target=x86_64-pc-windows-msvc
 
     - name: Run tests
       shell: pwsh
@@ -169,7 +170,7 @@ jobs:
 
   windows_aarch64:
     runs-on: windows-11-arm
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       TARGET: "aarch64-pc-windows-msvc"
     steps:
@@ -191,7 +192,7 @@ jobs:
     - name: Build wheel
       run: |
         python.exe -m pip install --upgrade pip "maturin>=1,<2"
-        maturin.exe build --release --strip --target="$env:TARGET"
+        maturin.exe build --release --strip --locked --target="$env:TARGET"
 
     - name: Run tests
       shell: pwsh

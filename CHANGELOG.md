@@ -1,6 +1,19 @@
 # Changelog
 
-## 0.13.2 [2026-12-08]
+## 0.13.2 [2026-12-15]
+
+### Added
+
+- Add `etree.write_file()` backed by Uppsala's bounded streaming writer
+  (`Document::write_node_standalone_to_writer`) to serialize compact UTF-8/ASCII
+  trees directly to disk without large intermediate `bytes` allocations.
+- Add native bulk-aggregation and inspection helpers on `etree._Element`:
+  `extend_copies()`, `clone_matching_elements()`, `fast_has_any_match()`, and
+  `all_namespace_uris()`.
+- Add `lenient` and `enforce_qname_length_facets` keyword arguments to
+  `XsdValidator()` and `XsdValidator.from_file()` (wired from
+  `etree.XMLSchema(lenient=...)` via Uppsala's `XsdOptions`) so datatype rules
+  apply during schema construction as well as instance validation.
 
 ### Performance
 
@@ -10,6 +23,12 @@
     GIL-free runtime-dispatched AVX2 UTF-8 validation (`src/fast.rs`) and
     single-call native `etree_fromstring`, `etree_fromstring_many`, and
     `etree_create_element` entry points.
+  - Compact-backed `etree.Element(tag, attrib=..., nsmap=..., **extra)`
+    construction (`etree_create_element_with_nsmap`) and compact-DOM
+    attribute edits (`set_attribute_compact` / `remove_attribute_compact`).
+  - Bulk pre-reserved compact subtree imports with `CompactImportCache` in
+    `_Element.extend_copies()` and wave-parallel compact serialization via
+    Uppsala 0.12.3.
   - GIL-aware `DocLock<T>` replacing `Mutex` on uncontended GIL paths while
     preserving full atomic reader/writer locking during `py.detach`.
   - Frozen, freelist-pooled native `_Element`, `_DocHolderBase`,
@@ -40,7 +59,14 @@
 
 ### Changed
 
-- Update Uppsala to 0.12.2.
+- Update Uppsala to 0.12.3 (adds `XsdOptions` / `from_schema_with_options`,
+  compact attribute edits, `CompactImportCache`, streaming standalone writer,
+  parallel compact serialization and sibling XSD validation, XSD union/assertion
+  support, ignoring subsequent duplicate `xs:import` hints, and XML/XPath/XSD
+  conformance fixes).
+- Lock CI/release wheel builds to `Cargo.lock` (`--locked`) with explicit
+  max-optimization release profile (`opt-level = 3`, `lto = "fat"`,
+  `codegen-units = 1`, `strip = true`).
 
 ## 0.13.1 [2026-11-09]
 

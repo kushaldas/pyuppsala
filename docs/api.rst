@@ -1435,7 +1435,7 @@ XPathEvaluator
 XsdValidator
 ------------
 
-.. class:: XsdValidator(schema_xml: str)
+.. class:: XsdValidator(schema_xml: str, *, lenient: bool = False, enforce_qname_length_facets: bool = True)
 
    XSD schema validator. Supports XSD structures and datatypes, 44+ built-in
    types, facets, complex types, extensions, restrictions, list types,
@@ -1443,6 +1443,11 @@ XsdValidator
    constraints.
 
    :param schema_xml: An XSD schema as an XML string.
+   :param lenient: Enable libxml2-compatible datatype validation for schema
+       defaults/fixed values and instance validation (default ``False``).
+   :param enforce_qname_length_facets: Enforce length facets on ``xs:QName``
+       and ``xs:NOTATION`` values during schema construction and validation
+       (default ``True``).
 
    .. code-block:: python
 
@@ -1455,7 +1460,7 @@ XsdValidator
       """
       validator = XsdValidator(schema)
 
-   .. staticmethod:: from_file(schema_xml: str, base_path: str) -> XsdValidator
+   .. staticmethod:: from_file(schema_xml: str, base_path: str, *, lenient: bool = False, enforce_qname_length_facets: bool = True) -> XsdValidator
 
       Create a validator that resolves ``xs:include``, ``xs:import``, and
       ``xs:redefine`` relative to *base_path*.
