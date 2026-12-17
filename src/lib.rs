@@ -6117,6 +6117,71 @@ impl Document {
         })
     }
 
+    /// Remove an `xmlns` declaration for `prefix` (`None` or `""` for the
+    /// default namespace) directly on an element node.
+    #[pyo3(signature = (node, prefix=None))]
+    fn remove_namespace_declaration(
+        &self,
+        py: Python<'_>,
+        node: &Node,
+        prefix: Option<&str>,
+    ) -> PyResult<bool> {
+        ensure_node_in_document(&self.inner, node, "node")?;
+        let prefix = validate_prefix(prefix)?;
+        let mut guard = self.inner.write_gil(py)?;
+        guard.with_doc_mut(|_input, doc| {
+            if doc.node_kind_tag_of(node.id) != Some(NodeKindTag::Element) {
+                return Err(PyValueError::new_err("Node is not an element"));
+            }
+            Ok(doc.remove_namespace_declaration(node.id, prefix))
+        })
+    }
+
+    /// Prune unused and redundant namespace declarations in a subtree,
+    /// consolidating descendant prefixes to in-scope ancestor and `top_nsmap`
+    /// bindings while preserving `keep_ns_prefixes`.
+    #[pyo3(signature = (root=None, top_nsmap=None, keep_ns_prefixes=None))]
+    fn cleanup_namespaces(
+        &self,
+        py: Python<'_>,
+        root: Option<&Node>,
+        top_nsmap: Option<&Bound<'_, PyAny>>,
+        keep_ns_prefixes: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let explicit_id = match root {
+            Some(n) => {
+                ensure_node_in_document(&self.inner, n, "root")?;
+                Some(n.id)
+            }
+            None => None,
+        };
+        let top_pairs = extract_cleanup_top_nsmap(top_nsmap)?;
+        let keep_list = extract_cleanup_keep_prefixes(keep_ns_prefixes)?;
+        let detached = DocLock::enter_detached(&self.inner, py)?;
+        let res = py.detach(move || -> Result<(), &'static str> {
+            let mut guard = detached.try_write()?;
+            let top_refs: Vec<(&str, &str)> = top_pairs
+                .iter()
+                .map(|(p, u)| (p.as_str(), u.as_str()))
+                .collect();
+            let keep_refs: Vec<&str> = keep_list.iter().map(String::as_str).collect();
+            guard.with_doc_mut(|_input, doc| {
+                let Some(target) = explicit_id.or_else(|| doc.document_element()) else {
+                    return Ok(());
+                };
+                if !doc.cleanup_namespaces(target, &top_refs, &keep_refs) {
+                    return Err("Node is not an element");
+                }
+                Ok(())
+            })
+        });
+        match res {
+            Ok(()) => Ok(()),
+            Err("Node is not an element") => Err(PyValueError::new_err("Node is not an element")),
+            Err(msg) => Err(PyRuntimeError::new_err(msg)),
+        }
+    }
+
     /// Insert a child node before a reference node.
     fn insert_before(
         &self,
@@ -7710,6 +7775,118 @@ fn etree_create_element_with_nsmap(
     DocHolderBase::proxy_for_id(holder.bind(py), root_id)
 }
 
+/// Extract and validate `top_nsmap` for `cleanup_namespaces`.
+fn extract_cleanup_top_nsmap(
+    top_nsmap: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Vec<(String, String)>> {
+    let Some(obj) = top_nsmap else {
+        return Ok(Vec::new());
+    };
+    if obj.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        out.reserve(dict.len());
+        for (k, v) in dict.iter() {
+            let pfx_owned: Option<String> = if k.is_none() {
+                None
+            } else {
+                Some(
+                    k.extract::<String>()
+                        .map_err(|_| PyTypeError::new_err("top_nsmap keys must be str or None"))?,
+                )
+            };
+            let uri = v
+                .extract::<String>()
+                .map_err(|_| PyTypeError::new_err("top_nsmap values must be str"))?;
+            let pfx = validate_prefix(pfx_owned.as_deref())?;
+            validate_ns_declaration(pfx, &uri)?;
+            out.push((pfx.unwrap_or("").to_string(), uri));
+        }
+    } else {
+        let items = obj
+            .call_method0("items")
+            .map_err(|_| PyTypeError::new_err("top_nsmap must be a mapping of prefix -> URI"))?;
+        for pair in items.try_iter()? {
+            let pair = pair?;
+            let (k, v): (Bound<'_, PyAny>, Bound<'_, PyAny>) = pair
+                .extract()
+                .map_err(|_| PyTypeError::new_err("top_nsmap items must be (prefix, uri) pairs"))?;
+            let pfx_owned: Option<String> = if k.is_none() {
+                None
+            } else {
+                Some(
+                    k.extract::<String>()
+                        .map_err(|_| PyTypeError::new_err("top_nsmap keys must be str or None"))?,
+                )
+            };
+            let uri = v
+                .extract::<String>()
+                .map_err(|_| PyTypeError::new_err("top_nsmap values must be str"))?;
+            let pfx = validate_prefix(pfx_owned.as_deref())?;
+            validate_ns_declaration(pfx, &uri)?;
+            out.push((pfx.unwrap_or("").to_string(), uri));
+        }
+    }
+    Ok(out)
+}
+
+/// Extract and validate `keep_ns_prefixes` for `cleanup_namespaces`.
+fn extract_cleanup_keep_prefixes(
+    keep_ns_prefixes: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Vec<String>> {
+    let Some(obj) = keep_ns_prefixes else {
+        return Ok(Vec::new());
+    };
+    if obj.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for item in obj.try_iter()? {
+        let item = item?;
+        if item.is_none() {
+            out.push(String::new());
+        } else {
+            let s = item.extract::<String>().map_err(|_| {
+                PyTypeError::new_err("keep_ns_prefixes entries must be str or None")
+            })?;
+            out.push(s);
+        }
+    }
+    Ok(out)
+}
+
+/// Native GIL-released `etree.cleanup_namespaces` entry point.
+#[pyfunction]
+#[pyo3(signature = (el, top_nsmap=None, keep_ns_prefixes=None))]
+fn etree_cleanup_namespaces(
+    py: Python<'_>,
+    el: &ElementBase,
+    top_nsmap: Option<&Bound<'_, PyAny>>,
+    keep_ns_prefixes: Option<&Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    let top_pairs = extract_cleanup_top_nsmap(top_nsmap)?;
+    let keep_list = extract_cleanup_keep_prefixes(keep_ns_prefixes)?;
+    let shared = Arc::clone(&el.holder_py().get().shared);
+    let root_id = NodeId::new(el.node_id.get());
+    let detached = DocLock::enter_detached(&shared, py)?;
+    let res = py.detach(move || -> Result<(), &'static str> {
+        let mut guard = detached.try_write()?;
+        let top_refs: Vec<(&str, &str)> = top_pairs
+            .iter()
+            .map(|(p, u)| (p.as_str(), u.as_str()))
+            .collect();
+        let keep_refs: Vec<&str> = keep_list.iter().map(String::as_str).collect();
+        guard.with_doc_mut(|_input, doc| {
+            // Matching lxml: calling cleanup_namespaces on a comment/PI is a no-op.
+            let _ = doc.cleanup_namespaces(root_id, &top_refs, &keep_refs);
+        });
+        Ok(())
+    });
+    res.map_err(PyRuntimeError::new_err)
+}
+
 /// Fast native `etree.tostring` path: serializes directly from `_Element` into
 /// the thread-local byte scratch buffer (GIL-free, single-pass compact byte
 /// serializer + inline ASCII charrefs + O(1) bare-name check).
@@ -8565,6 +8742,7 @@ fn _pyuppsala(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(etree_fromstring_many, m)?)?;
     m.add_function(wrap_pyfunction!(etree_create_element, m)?)?;
     m.add_function(wrap_pyfunction!(etree_create_element_with_nsmap, m)?)?;
+    m.add_function(wrap_pyfunction!(etree_cleanup_namespaces, m)?)?;
     m.add_function(wrap_pyfunction!(etree_tostring, m)?)?;
     m.add_function(wrap_pyfunction!(etree_write_file, m)?)?;
     m.add_function(wrap_pyfunction!(iterparse_text, m)?)?;

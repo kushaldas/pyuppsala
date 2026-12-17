@@ -419,8 +419,9 @@ Supported features
   provides native bulk-scan extensions: ``fast_count``, ``fast_has``,
   ``fast_sum_int_attr``, ``fast_collect_attr``, ``fast_collect_text``, and
   ``fast_collect_grouped_text``.
-- **Parser & validation**: :class:`XMLParser`, :func:`register_namespace`, and
-  :class:`XMLSchema` (wrapping :class:`pyuppsala.XsdValidator`).
+- **Parser & validation**: :class:`XMLParser`, :func:`register_namespace`,
+  :func:`cleanup_namespaces`, and :class:`XMLSchema` (wrapping
+  :class:`pyuppsala.XsdValidator`).
 - **XSLT**: :class:`XSLT` supports native XSLT 1.0 transforms with EXSLT regexp
   compatibility enabled by default.
 - **Cross-tree moves**: appending an element from another tree deep-copies the
@@ -578,6 +579,7 @@ API reference
 .. autofunction:: ElementTree
 .. autofunction:: native_document
 .. autofunction:: register_namespace
+.. autofunction:: cleanup_namespaces
 .. autodata:: MAX_XPATH_NODE_VISITS
 .. autoclass:: QName
    :members:
@@ -593,7 +595,7 @@ API reference
 Current pyFF stylesheet compatibility
 -------------------------------------
 
-The Uppsala 0.12.3 dependency from crates.io supports external XSLT parameters
+The Uppsala 0.12.4 dependency from crates.io supports external XSLT parameters
 and the implicit ``xml`` namespace binding required by ``tidy.xsl`` and
 ``eidas-cleanup.xsl``. Copied attributes retain their namespace declarations
 when source ancestors are omitted, so the serialized result can be reparsed

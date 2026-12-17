@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Callable, Iterator, Optional, Union
+from typing import Callable, Iterable, Iterator, Mapping, Optional, Union
 
 # Exceptions
 
@@ -532,6 +532,19 @@ class Document:
         ``prefix=None`` sets the default namespace (``xmlns="uri"``).
         ``uri`` must be XML-compatible text.
         """
+        ...
+    def remove_namespace_declaration(
+        self, node: Node, prefix: Optional[str] = None
+    ) -> bool:
+        """Remove an ``xmlns`` declaration directly from an element node."""
+        ...
+    def cleanup_namespaces(
+        self,
+        root: Optional[Node] = None,
+        top_nsmap: Optional[Mapping[Optional[str], str]] = None,
+        keep_ns_prefixes: Optional[Iterable[Optional[str]]] = None,
+    ) -> None:
+        """Prune unused and redundant namespace declarations in a subtree."""
         ...
     def insert_before(self, parent: Node, new_child: Node, reference: Node) -> None:
         """Insert a child node before a reference node."""

@@ -56,6 +56,7 @@ __all__ = [
     # Parser & validation
     "XMLParser",
     "register_namespace",
+    "cleanup_namespaces",
     "XMLSchema",
     # Transformation
     "XSLT",
@@ -275,6 +276,30 @@ def register_namespace(prefix, uri):
         if u == uri or p == prefix:
             del _namespace_map[u]
     _namespace_map[uri] = prefix
+
+
+def cleanup_namespaces(tree_or_element, top_nsmap=None, keep_ns_prefixes=None):
+    """Remove all namespace declarations from a subtree that are not used by
+    any of the elements or attributes in that tree.
+
+    Consolidates descendant prefixes onto in-scope ancestor and ``top_nsmap``
+    declarations and prunes unused or redundant declarations in place while
+    preserving any prefixes listed in ``keep_ns_prefixes`` (for example,
+    prefixes referenced only from QName attribute values like
+    ``xsi:type="xsd:string"``).
+    """
+    if isinstance(tree_or_element, _ElementTree):
+        el = tree_or_element.getroot()
+        if el is None:
+            return
+    elif isinstance(tree_or_element, _Element):
+        el = tree_or_element
+    else:
+        raise TypeError(
+            "Argument must be an Element or ElementTree, got %s"
+            % type(tree_or_element).__name__
+        )
+    _u.etree_cleanup_namespaces(el, top_nsmap, keep_ns_prefixes)
 
 
 def _tag_split(tag):

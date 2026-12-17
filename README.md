@@ -226,9 +226,10 @@ with mypy/pyright.
 
 ## Development
 
-Builds use Uppsala 0.12.3 from crates.io, including the compact-DOM fast paths,
-streaming C14N, XSLT parameter support, and namespace fixes for copied and
-computed attributes. A sibling Uppsala checkout is not required.
+Builds use Uppsala 0.12.4 from crates.io, including the compact-DOM fast paths,
+native namespace cleanup (`cleanup_namespaces`), streaming C14N, XSLT parameter
+support, and namespace fixes for copied and computed attributes. A sibling
+Uppsala checkout is not required.
 
 ```bash
 # Clone the repository
