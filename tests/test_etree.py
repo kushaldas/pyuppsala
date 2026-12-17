@@ -3167,3 +3167,68 @@ def test_document_remove_and_cleanup_namespaces():
     assert doc.remove_namespace_declaration(root, "unused") is False
     doc.cleanup_namespaces()
     assert doc.to_xml() == '<md:Root xmlns:md="urn:md"><md:C/></md:Root>'
+
+
+def test_cleanup_namespaces_attached_subtrees_and_isolation():
+    import pyuppsala
+
+    xml = (
+        '<a:outer xmlns:a="urn:a" xmlns:s="urn:outer-s" xmlns:unused_anc="urn:unused-anc">'
+        '<target xmlns:unused_sub="urn:unused-sub" xmlns:s="urn:inner-s" xmlns:dup="urn:a">'
+        '<dup:item dup:k="1" s:attr="2"/>'
+        '<shadow xmlns:s="urn:unused-shadow"><q:leaf xmlns:q="urn:inner-s"/></shadow>'
+        '</target>'
+        '<sib xmlns:unused_sib="urn:unused-sib">'
+        '<dup_sib:other xmlns:dup_sib="urn:a" dup_sib:v="3"/>'
+        '</sib>'
+        '</a:outer>'
+    )
+    expected = (
+        '<a:outer xmlns:a="urn:a" xmlns:s="urn:outer-s" xmlns:unused_anc="urn:unused-anc">'
+        '<target xmlns:s="urn:inner-s">'
+        '<a:item a:k="1" s:attr="2"/>'
+        '<shadow><s:leaf/></shadow>'
+        '</target>'
+        '<sib xmlns:unused_sib="urn:unused-sib">'
+        '<dup_sib:other xmlns:dup_sib="urn:a" dup_sib:v="3"/>'
+        '</sib>'
+        '</a:outer>'
+    )
+
+    def expanded_snapshot(el):
+        return (
+            el.tag,
+            sorted(el.attrib.items()),
+            [expanded_snapshot(c) for c in el],
+        )
+
+    orig_snap = expanded_snapshot(P.fromstring(xml))
+
+    # 1. etree.cleanup_namespaces(child)
+    root_el = P.fromstring(xml)
+    target_el = root_el[0]
+    sib_el = root_el[1]
+    P.cleanup_namespaces(target_el)
+    out_el = P.tostring(root_el, encoding="unicode")
+    assert out_el == expected
+    assert "unused_anc" in root_el.nsmap
+    assert "unused_sib" in sib_el.nsmap
+    assert sib_el[0].prefix == "dup_sib"
+    assert target_el[0].prefix == "a"
+    assert expanded_snapshot(P.fromstring(out_el)) == orig_snap
+
+    # 2. etree.cleanup_namespaces(ElementTree(child))
+    root_tree = P.fromstring(xml)
+    P.cleanup_namespaces(P.ElementTree(root_tree[0]))
+    out_tree = P.tostring(root_tree, encoding="unicode")
+    assert out_tree == expected
+    assert expanded_snapshot(P.fromstring(out_tree)) == orig_snap
+
+    # 3. Document.cleanup_namespaces(root=child)
+    doc = pyuppsala.Document(xml)
+    doc_outer = doc.document_element
+    doc_target = doc_outer.children[0]
+    doc.cleanup_namespaces(root=doc_target)
+    out_doc = doc.to_xml()
+    assert out_doc == expected
+    assert expanded_snapshot(P.fromstring(out_doc)) == orig_snap
