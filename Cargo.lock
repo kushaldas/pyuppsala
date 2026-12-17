@@ -329,9 +329,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "uppsala"
-version = "0.12.3"
+version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed22db1007a57f3760aee4da9f452de4bcf8726b01e24fe1a6624655ef5c49a6"
+checksum = "2417c725c7329d4de9e12797a547afe764880b775adce7e23c9abdab993b363f"
 
 [[package]]
 name = "ureq"

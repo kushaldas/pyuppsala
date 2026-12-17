@@ -3080,3 +3080,155 @@ def test_write_file_pretty_print_streaming_edge_cases(tmp_path):
         assert out.read_bytes() == P.tostring(
             nested, encoding=enc, xml_declaration=decl, pretty_print=True
         )
+
+
+def test_cleanup_namespaces_consolidates_and_prunes():
+    import copy
+
+    src = P.fromstring(
+        '<EntitiesDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata">'
+        '<ns0:EntityDescriptor xmlns:ns0="urn:oasis:names:tc:SAML:2.0:metadata"'
+        ' xmlns:ns1="urn:oasis:names:tc:SAML:metadata:rpi"'
+        ' xmlns:xs="http://www.w3.org/2001/XMLSchema"'
+        ' xmlns:xsd="http://www.w3.org/2001/XMLSchema"'
+        ' xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"'
+        ' entityID="https://sp.example.org/sp">'
+        '<ns0:Extensions><ns1:RegistrationInfo registrationAuthority="https://fed.example.org/"/>'
+        '<ns0:Attr xsi:type="xs:string">v</ns0:Attr></ns0:Extensions>'
+        '<ns0:ContactPerson xmlns:remd="http://refeds.org/metadata" remd:type="sec"/>'
+        '</ns0:EntityDescriptor></EntitiesDescriptor>'
+    )
+    nsmap = {
+        "md": "urn:oasis:names:tc:SAML:2.0:metadata",
+        "mdrpi": "urn:oasis:names:tc:SAML:metadata:rpi",
+        "xs": "http://www.w3.org/2001/XMLSchema",
+        "xsi": "http://www.w3.org/2001/XMLSchema-instance",
+        "unused": "urn:example:unused",
+    }
+    nsmap.update(src[0].nsmap)
+    agg = P.Element("{urn:oasis:names:tc:SAML:2.0:metadata}EntitiesDescriptor", nsmap=nsmap)
+    agg.extend([copy.deepcopy(src[0])])
+
+    # Hold live proxies across cleanup to verify cache invalidation.
+    ent = agg[0]
+    assert ent.prefix == "ns0"
+    assert "unused" in agg.nsmap
+
+    P.cleanup_namespaces(agg, keep_ns_prefixes={"xs"})
+
+    assert ent.prefix == "md"
+    assert agg.nsmap == {
+        "md": "urn:oasis:names:tc:SAML:2.0:metadata",
+        "mdrpi": "urn:oasis:names:tc:SAML:metadata:rpi",
+        "xs": "http://www.w3.org/2001/XMLSchema",
+        "xsi": "http://www.w3.org/2001/XMLSchema-instance",
+    }
+    out = P.tostring(agg, encoding="unicode")
+    assert "ns0" not in out and "ns1" not in out and "xsd" not in out and "unused" not in out
+    assert "<md:EntityDescriptor " in out
+    assert "<mdrpi:RegistrationInfo " in out
+    assert '<md:ContactPerson xmlns:remd="http://refeds.org/metadata" remd:type="sec"/>' in out
+
+
+def test_cleanup_namespaces_element_tree_top_nsmap_and_errors():
+    root = P.fromstring('<ns0:root xmlns:ns0="urn:a"><ns0:child/></ns0:root>')
+    tree = P.ElementTree(root)
+    P.cleanup_namespaces(tree, top_nsmap={"a": "urn:a", "k": "urn:k"}, keep_ns_prefixes=["k"])
+    assert P.tostring(root, encoding="unicode") == (
+        '<a:root xmlns:a="urn:a" xmlns:k="urn:k"><a:child/></a:root>'
+    )
+    assert root.prefix == "a"
+    assert root[0].prefix == "a"
+
+    # Empty ElementTree and Comment/PI nodes are no-ops.
+    P.cleanup_namespaces(P.ElementTree())
+    P.cleanup_namespaces(P.Comment("hi"))
+
+    with pytest.raises(TypeError):
+        P.cleanup_namespaces("not an element")
+    with pytest.raises(ValueError):
+        P.cleanup_namespaces(root, top_nsmap={"xmlns": "urn:bad"})
+    with pytest.raises(ValueError):
+        P.cleanup_namespaces(root, top_nsmap={"bad prefix": "urn:bad"})
+    with pytest.raises(TypeError):
+        P.cleanup_namespaces(root, top_nsmap={123: "urn:bad"})
+    with pytest.raises(TypeError):
+        P.cleanup_namespaces(root, keep_ns_prefixes=[123])
+
+
+def test_document_remove_and_cleanup_namespaces():
+    import pyuppsala
+
+    doc = pyuppsala.Document(
+        '<md:Root xmlns:md="urn:md" xmlns:unused="urn:u"><ns0:C xmlns:ns0="urn:md"/></md:Root>'
+    )
+    root = doc.document_element
+    assert doc.remove_namespace_declaration(root, "unused") is True
+    assert doc.remove_namespace_declaration(root, "unused") is False
+    doc.cleanup_namespaces()
+    assert doc.to_xml() == '<md:Root xmlns:md="urn:md"><md:C/></md:Root>'
+
+
+def test_cleanup_namespaces_attached_subtrees_and_isolation():
+    import pyuppsala
+
+    xml = (
+        '<a:outer xmlns:a="urn:a" xmlns:s="urn:outer-s" xmlns:unused_anc="urn:unused-anc">'
+        '<target xmlns:unused_sub="urn:unused-sub" xmlns:s="urn:inner-s" xmlns:dup="urn:a">'
+        '<dup:item dup:k="1" s:attr="2"/>'
+        '<shadow xmlns:s="urn:unused-shadow"><q:leaf xmlns:q="urn:inner-s"/></shadow>'
+        '</target>'
+        '<sib xmlns:unused_sib="urn:unused-sib">'
+        '<dup_sib:other xmlns:dup_sib="urn:a" dup_sib:v="3"/>'
+        '</sib>'
+        '</a:outer>'
+    )
+    expected = (
+        '<a:outer xmlns:a="urn:a" xmlns:s="urn:outer-s" xmlns:unused_anc="urn:unused-anc">'
+        '<target xmlns:s="urn:inner-s">'
+        '<a:item a:k="1" s:attr="2"/>'
+        '<shadow><s:leaf/></shadow>'
+        '</target>'
+        '<sib xmlns:unused_sib="urn:unused-sib">'
+        '<dup_sib:other xmlns:dup_sib="urn:a" dup_sib:v="3"/>'
+        '</sib>'
+        '</a:outer>'
+    )
+
+    def expanded_snapshot(el):
+        return (
+            el.tag,
+            sorted(el.attrib.items()),
+            [expanded_snapshot(c) for c in el],
+        )
+
+    orig_snap = expanded_snapshot(P.fromstring(xml))
+
+    # 1. etree.cleanup_namespaces(child)
+    root_el = P.fromstring(xml)
+    target_el = root_el[0]
+    sib_el = root_el[1]
+    P.cleanup_namespaces(target_el)
+    out_el = P.tostring(root_el, encoding="unicode")
+    assert out_el == expected
+    assert "unused_anc" in root_el.nsmap
+    assert "unused_sib" in sib_el.nsmap
+    assert sib_el[0].prefix == "dup_sib"
+    assert target_el[0].prefix == "a"
+    assert expanded_snapshot(P.fromstring(out_el)) == orig_snap
+
+    # 2. etree.cleanup_namespaces(ElementTree(child))
+    root_tree = P.fromstring(xml)
+    P.cleanup_namespaces(P.ElementTree(root_tree[0]))
+    out_tree = P.tostring(root_tree, encoding="unicode")
+    assert out_tree == expected
+    assert expanded_snapshot(P.fromstring(out_tree)) == orig_snap
+
+    # 3. Document.cleanup_namespaces(root=child)
+    doc = pyuppsala.Document(xml)
+    doc_outer = doc.document_element
+    doc_target = doc_outer.children[0]
+    doc.cleanup_namespaces(root=doc_target)
+    out_doc = doc.to_xml()
+    assert out_doc == expected
+    assert expanded_snapshot(P.fromstring(out_doc)) == orig_snap

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Iterable, Iterator, Optional, Protocol, Union, overload
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Protocol, Union, overload
 
 # Per-evaluation node-visit budget applied by ``_Element.xpath``. Defaults to
 # pyuppsala's native anti-DoS cap; raise only for trusted large documents.
@@ -35,6 +35,11 @@ class XIncludeError(LxmlError): ...
 # ---------------------------------------------------------------------------
 
 def register_namespace(prefix: str, uri: str) -> None: ...
+def cleanup_namespaces(
+    tree_or_element: Union[_Element, _ElementTree],
+    top_nsmap: Optional[Mapping[Optional[str], str]] = None,
+    keep_ns_prefixes: Optional[Iterable[Optional[str]]] = None,
+) -> None: ...
 
 class QName:
     text: str
