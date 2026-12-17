@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.13.3 [2026-12-17]
+
+### Added
+
+- Add `etree.cleanup_namespaces(tree_or_element, top_nsmap=None, keep_ns_prefixes=None)`
+  backed by a GIL-released native implementation (`etree_cleanup_namespaces`) on
+  Uppsala's `CompactTree` and `Mutable` DOMs to consolidate descendant prefixes
+  onto in-scope ancestor/`top_nsmap` bindings and prune unused or redundant
+  namespace declarations in place.
+- Add `Document.cleanup_namespaces(root=None, top_nsmap=None, keep_ns_prefixes=None)`
+  and `Document.remove_namespace_declaration(node, prefix=None)` on the low-level
+  `Document` API.
+
+### Changed
+
+- Upgrade the `uppsala` dependency from `0.12.3` to `0.12.4` (adds native
+  `Document::cleanup_namespaces`, `Document::remove_namespace_declaration`, and
+  redundant inherited-namespace filtering during compact subtree imports).
+
 ## 0.13.2 [2026-12-15]
 
 ### Added

@@ -7,7 +7,7 @@ Python bindings for the [Uppsala](https://crates.io/crates/uppsala) XML library
 pyuppsala gives you a fast, correct, and memory-safe XML toolkit from Python
 with no C dependencies to compile and no transitive native libraries to audit.
 
-pyuppsala 0.13.2 uses Uppsala 0.12.3.
+pyuppsala 0.13.3 uses Uppsala 0.12.4.
 
 ## Features
 
